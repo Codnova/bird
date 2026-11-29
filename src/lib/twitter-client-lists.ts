@@ -1,3 +1,4 @@
+import { captureTimelinePage, classifyReadError, isQueryCompatibilityError, readErrorCode } from './capture-page.js';
 // ABOUTME: Mixin for Twitter Lists GraphQL operations.
 // ABOUTME: Provides methods to fetch user's owned lists, memberships, and list timelines.
 
@@ -394,9 +395,23 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
               continue;
             }
 
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
+            }
+
             if (!response.ok) {
               const text = await response.text();
-              return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+              return {
+                success: false as const,
+                error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                had404: false,
+              };
             }
 
             const data = (await response.json()) as {
@@ -422,11 +437,37 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
               errors?: Array<{ message: string }>;
             };
 
+            if (options.capturePage) {
+              if (data.errors?.length) {
+                const error = data.errors.map((e) => e.message).join(', ');
+                const errorCode = readErrorCode(data.errors);
+                return {
+                  success: false as const,
+                  error,
+                  errorCode,
+                  had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
+                };
+              } else {
+                const captureResult = captureTimelinePage(
+                  data.data?.list?.tweets_timeline?.timeline?.instructions,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw },
+                );
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
+            }
+
             if (data.errors && data.errors.length > 0) {
               return {
                 success: false as const,
                 error: data.errors.map((e) => e.message).join(', '),
-                had404: had404 || isQueryIdMismatch(data.errors),
+                had404: isQueryIdMismatch(data.errors),
               };
             }
 
@@ -437,6 +478,9 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
             return { success: true as const, tweets: pageTweets, cursor: nextCursor, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -454,10 +498,26 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        if (!page.success) {
+          return {
+            success: false,
+            pageOutcome: 'invalid',
+            error: page.error,
+            errorCode: ('errorCode' in page ? page.errorCode : undefined) ?? classifyReadError(page.error),
+          };
+        }
+        if ('captureResult' in page && page.captureResult) {
+          return page.captureResult;
+        }
+        return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {

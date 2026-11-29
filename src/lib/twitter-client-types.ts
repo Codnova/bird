@@ -299,7 +299,23 @@ export interface GetTweetResult {
   error?: string;
 }
 
-export type SearchResult =
+export type ErrorCode = 'rate_limit' | 'auth' | 'access_denied' | 'unavailable' | 'upstream';
+export type PageOutcome = 'terminal' | 'continuation' | 'stalled' | 'invalid';
+export type PageDiagnostic = {
+  reason:
+    | 'missing_instructions'
+    | 'empty_instructions'
+    | 'malformed_instructions'
+    | 'no_terminal_evidence'
+    | 'conflicting_cursors'
+    | 'repeated_cursor';
+  instructionCount: number;
+  entryCount: number;
+  unknownEntryCount: number;
+  bottomCursorCount: number;
+};
+
+export type SearchResult = (
   | {
       success: true;
       tweets: TweetData[];
@@ -312,7 +328,8 @@ export type SearchResult =
       tweets?: TweetData[];
       /** Cursor for fetching the next page of results */
       nextCursor?: string;
-    };
+    }
+) & { pageOutcome?: PageOutcome; errorCode?: ErrorCode; pageDiagnostic?: PageDiagnostic };
 
 export interface CurrentUserResult {
   success: boolean;

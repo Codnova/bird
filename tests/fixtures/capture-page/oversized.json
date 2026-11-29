@@ -1,0 +1,594 @@
+{
+  "tweets": [
+    {
+      "id": "101",
+      "text": "synthetic post 101",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "101",
+        "legacy": {
+          "full_text": "synthetic post 101",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "102",
+      "text": "synthetic post 102",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "102",
+        "legacy": {
+          "full_text": "synthetic post 102",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "103",
+      "text": "synthetic post 103",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "103",
+        "legacy": {
+          "full_text": "synthetic post 103",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "104",
+      "text": "synthetic post 104",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "104",
+        "legacy": {
+          "full_text": "synthetic post 104",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "105",
+      "text": "synthetic post 105",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "105",
+        "legacy": {
+          "full_text": "synthetic post 105",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "106",
+      "text": "synthetic post 106",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "106",
+        "legacy": {
+          "full_text": "synthetic post 106",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "107",
+      "text": "synthetic post 107",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "107",
+        "legacy": {
+          "full_text": "synthetic post 107",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "108",
+      "text": "synthetic post 108",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "108",
+        "legacy": {
+          "full_text": "synthetic post 108",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "109",
+      "text": "synthetic post 109",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "109",
+        "legacy": {
+          "full_text": "synthetic post 109",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "110",
+      "text": "synthetic post 110",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "110",
+        "legacy": {
+          "full_text": "synthetic post 110",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "111",
+      "text": "synthetic post 111",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "111",
+        "legacy": {
+          "full_text": "synthetic post 111",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "112",
+      "text": "synthetic post 112",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "112",
+        "legacy": {
+          "full_text": "synthetic post 112",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "113",
+      "text": "synthetic post 113",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "113",
+        "legacy": {
+          "full_text": "synthetic post 113",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "114",
+      "text": "synthetic post 114",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "114",
+        "legacy": {
+          "full_text": "synthetic post 114",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "115",
+      "text": "synthetic post 115",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "115",
+        "legacy": {
+          "full_text": "synthetic post 115",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "116",
+      "text": "synthetic post 116",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "116",
+        "legacy": {
+          "full_text": "synthetic post 116",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "117",
+      "text": "synthetic post 117",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "117",
+        "legacy": {
+          "full_text": "synthetic post 117",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "118",
+      "text": "synthetic post 118",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "118",
+        "legacy": {
+          "full_text": "synthetic post 118",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "119",
+      "text": "synthetic post 119",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "119",
+        "legacy": {
+          "full_text": "synthetic post 119",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "120",
+      "text": "synthetic post 120",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "120",
+        "legacy": {
+          "full_text": "synthetic post 120",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "121",
+      "text": "synthetic post 121",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "121",
+        "legacy": {
+          "full_text": "synthetic post 121",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "nextCursor": "next",
+  "pageOutcome": "continuation"
+}

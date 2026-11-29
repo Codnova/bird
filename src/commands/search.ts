@@ -1,4 +1,5 @@
 import type { Command } from 'commander';
+import { printCaptureFailure, printCaptureResult } from '../cli/capture-page.js';
 import { parsePaginationFlags } from '../cli/pagination.js';
 import type { CliContext } from '../cli/shared.js';
 import { mentionsQueryFromUserOption, normalizeHandle } from '../lib/normalize-handle.js';
@@ -13,6 +14,7 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
     .option('--all', 'Fetch all search results (paged)')
     .option('--max-pages <number>', 'Stop after N pages when using --all')
     .option('--cursor <string>', 'Resume pagination from a cursor')
+    .option('--capture-page', 'Fetch exactly one whole upstream page with explicit JSON outcome')
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
     .action(
@@ -23,6 +25,7 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
           all?: boolean;
           maxPages?: string;
           cursor?: string;
+          capturePage?: boolean;
           json?: boolean;
           jsonFull?: boolean;
         },
@@ -30,8 +33,13 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
         const opts = program.opts();
         const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
         const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
+        const capturePage = Boolean(cmdOpts.capturePage);
         const count = Number.parseInt(cmdOpts.count || '10', 10);
 
+        if (capturePage && (!Number.isInteger(count) || count <= 0)) {
+          printCaptureFailure('Invalid --count. Expected a positive integer.');
+          return;
+        }
         const pagination = parsePaginationFlags(cmdOpts);
         if (!pagination.ok) {
           console.error(`${ctx.p('err')}${pagination.error}`);
@@ -46,11 +54,15 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
         }
 
         if (!cookies.authToken || !cookies.ct0) {
+          if (capturePage) {
+            printCaptureFailure('Missing required credentials', 'auth');
+            return;
+          }
           console.error(`${ctx.p('err')}Missing required credentials`);
           process.exit(1);
         }
 
-        const usePagination = pagination.usePagination;
+        const usePagination = capturePage || pagination.usePagination;
         if (maxPages !== undefined && !usePagination) {
           console.error(`${ctx.p('err')}--max-pages requires --all or --cursor.`);
           process.exit(1);
@@ -64,10 +76,16 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
         const includeRaw = cmdOpts.jsonFull ?? false;
         const searchOptions = { includeRaw };
         const paginationOptions = { includeRaw, maxPages, cursor: pagination.cursor };
-        const result = usePagination
-          ? await client.getAllSearchResults(query, paginationOptions)
-          : await client.search(query, count, searchOptions);
+        const result = capturePage
+          ? await client.search(query, count, { includeRaw, cursor: pagination.cursor, capturePage })
+          : usePagination
+            ? await client.getAllSearchResults(query, paginationOptions)
+            : await client.search(query, count, searchOptions);
 
+        if (capturePage) {
+          printCaptureResult(result);
+          return;
+        }
         if (result.success) {
           const isJson = Boolean(cmdOpts.json || cmdOpts.jsonFull);
           ctx.printTweetsResult(result, {

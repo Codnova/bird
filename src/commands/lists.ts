@@ -1,3 +1,4 @@
+import { printCaptureFailure, printCaptureResult } from '../cli/capture-page.js';
 // ABOUTME: CLI command for fetching Twitter Lists.
 // ABOUTME: Supports listing owned lists, memberships, and list timelines.
 
@@ -82,6 +83,7 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
     .option('--all', 'Fetch all tweets from list (paged). WARNING: your account might get banned using this flag')
     .option('--max-pages <number>', 'Fetch N pages (implies --all)')
     .option('--cursor <string>', 'Resume pagination from a cursor')
+    .option('--capture-page', 'Fetch exactly one whole upstream page with explicit JSON outcome')
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
     .action(
@@ -89,6 +91,7 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
         listIdOrUrl: string,
         cmdOpts: {
           count?: string;
+          capturePage?: boolean;
           json?: boolean;
           jsonFull?: boolean;
           all?: boolean;
@@ -99,8 +102,13 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
         const opts = program.opts();
         const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
         const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
+        const capturePage = Boolean(cmdOpts.capturePage);
         const count = Number.parseInt(cmdOpts.count || '20', 10);
 
+        if (capturePage && (!Number.isInteger(count) || count <= 0)) {
+          printCaptureFailure('Invalid --count. Expected a positive integer.');
+          return;
+        }
         const pagination = parsePaginationFlags(cmdOpts, { maxPagesImpliesPagination: true });
         if (!pagination.ok) {
           console.error(`${ctx.p('err')}${pagination.error}`);
@@ -113,7 +121,7 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
           process.exit(2);
         }
 
-        const usePagination = pagination.usePagination;
+        const usePagination = capturePage || pagination.usePagination;
         if (!usePagination && (!Number.isFinite(count) || count <= 0)) {
           console.error(`${ctx.p('err')}Invalid --count. Expected a positive integer.`);
           process.exit(1);
@@ -126,6 +134,10 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
         }
 
         if (!cookies.authToken || !cookies.ct0) {
+          if (capturePage) {
+            printCaptureFailure('Missing required credentials', 'auth');
+            return;
+          }
           console.error(`${ctx.p('err')}Missing required credentials`);
           process.exit(1);
         }
@@ -135,10 +147,16 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
         const timelineOptions = { includeRaw };
         const paginationOptions = { includeRaw, maxPages: pagination.maxPages, cursor: pagination.cursor };
 
-        const result = usePagination
-          ? await client.getAllListTimeline(listId, paginationOptions)
-          : await client.getListTimeline(listId, count, timelineOptions);
+        const result = capturePage
+          ? await client.getListTimeline(listId, count, { includeRaw, cursor: pagination.cursor, capturePage })
+          : usePagination
+            ? await client.getAllListTimeline(listId, paginationOptions)
+            : await client.getListTimeline(listId, count, timelineOptions);
 
+        if (capturePage) {
+          printCaptureResult(result);
+          return;
+        }
         if (result.success) {
           const isJson = Boolean(cmdOpts.json || cmdOpts.jsonFull);
           ctx.printTweetsResult(result, {

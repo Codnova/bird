@@ -1,6 +1,10 @@
 # Releasing bird
 
-Target destinations:
+## Codnova archive dependency (local fork)
+
+The workflow below is the historic upstream public release procedure, not the X Intelligence deployment workflow. For the maintained fork, follow [README — Maintaining the Codnova fork](../README.md#maintaining-the-codnova-fork) and the archive's matching pinned revision. Build a clean isolated checkout with frozen lockfile, test and inspect the local tarball, record its SHA-256 and the full source commit, and verify the fork-only flags and profile command. Keep the running service's executable untouched until the paired archive release is ready. A local deployment does not require publishing to npm, tagging/pushing a release, or modifying the upstream Homebrew tap.
+
+Target destinations (upstream only):
 - npm: `@steipete/bird`
 - Homebrew: tap formula in `steipete/homebrew-tap` (e.g., `bird.rb`)
 

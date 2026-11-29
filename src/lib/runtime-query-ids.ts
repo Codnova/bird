@@ -296,7 +296,7 @@ export function createRuntimeQueryIdStore(options: RuntimeQueryIdsOptions = {}):
         return current ?? null;
       }
 
-      const ids: Record<string, string> = {};
+      const ids: Record<string, string> = { ...current?.snapshot.ids };
       for (const name of operationNames) {
         const entry = discovered.get(name);
         if (entry?.queryId) {

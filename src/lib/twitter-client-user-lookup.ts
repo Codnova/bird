@@ -1,7 +1,8 @@
+import { classifyReadError, isQueryCompatibilityError, readErrorCode } from './capture-page.js';
 import { normalizeHandle } from './normalize-handle.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
-import type { AboutAccountResult } from './twitter-client-types.js';
+import type { AboutAccountResult, ErrorCode } from './twitter-client-types.js';
 
 /** Result of username to userId lookup */
 export interface UserLookupResult {
@@ -9,7 +10,10 @@ export interface UserLookupResult {
   userId?: string;
   username?: string;
   name?: string;
+  profile?: Record<string, unknown>;
   error?: string;
+  errorCode?: ErrorCode;
+  compatibilityFailure?: boolean;
 }
 
 export interface TwitterClientUserLookupMethods {
@@ -73,6 +77,11 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             headers: this.getHeaders(),
           });
 
+          if ([401, 403, 429].includes(response.status)) {
+            const error = `HTTP ${response.status}`;
+            return { success: false, error, errorCode: classifyReadError(error, response.status) };
+          }
+
           if (!response.ok) {
             const text = await response.text();
             if (response.status === 404) {
@@ -80,8 +89,8 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
               lastError = `HTTP ${response.status}`;
               continue;
             }
-            lastError = `HTTP ${response.status}: ${text.slice(0, 200)}`;
-            continue;
+            const error = `HTTP ${response.status}: ${text.slice(0, 200)}`;
+            return { success: false, error, errorCode: classifyReadError(error, response.status) };
           }
 
           const data = (await response.json()) as {
@@ -104,9 +113,22 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             errors?: Array<{ message: string }>;
           };
 
+          if (data.errors?.length) {
+            const error = data.errors.map((e) => e.message).join(', ');
+            const errorCode = readErrorCode(data.errors);
+            if (errorCode !== 'upstream') {
+              return { success: false, error, errorCode };
+            }
+            if (!isQueryCompatibilityError(data.errors)) {
+              return { success: false, error, errorCode };
+            }
+            lastError = error;
+            continue;
+          }
+
           // Check for user not found
           if (data.data?.user?.result?.__typename === 'UserUnavailable') {
-            return { success: false, error: `User @${screenName} not found or unavailable` };
+            return { success: false, error: `User @${screenName} not found or unavailable`, errorCode: 'unavailable' };
           }
 
           const userResult = data.data?.user?.result;
@@ -120,26 +142,31 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
               userId,
               username,
               name,
+              profile: userResult as Record<string, unknown>,
             };
           }
 
-          if (data.errors && data.errors.length > 0) {
-            lastError = data.errors.map((e) => e.message).join(', ');
-            continue;
-          }
-
-          lastError = 'Could not parse user data from response';
+          return { success: false, error: 'Could not parse user data from response', errorCode: 'upstream' };
         } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
+          return {
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+            errorCode: 'upstream',
+          };
         }
       }
 
-      return { success: false, error: lastError ?? 'Unknown error looking up user' };
+      return {
+        success: false,
+        error: lastError ?? 'Unknown error looking up user',
+        errorCode: 'upstream',
+        compatibilityFailure: true,
+      };
     }
 
     /**
      * Look up a user's ID by their username/handle.
-     * Uses GraphQL UserByScreenName first, then falls back to REST on transient failures.
+     * Uses GraphQL UserByScreenName first, then falls back to REST after exhausting compatible query IDs.
      */
     async getUserIdByUsername(username: string): Promise<UserLookupResult> {
       const cleanUsername = normalizeHandle(username);
@@ -152,12 +179,12 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
         return graphqlResult;
       }
 
-      // If GraphQL definitively says user is unavailable, don't retry with REST
-      if (graphqlResult.error?.includes('not found or unavailable')) {
+      // Rate, authentication, access and other non-compatibility failures are terminal.
+      if (!graphqlResult.compatibilityFailure) {
         return graphqlResult;
       }
 
-      // Fallback to REST API for transient GraphQL errors
+      // Fallback to REST API only for GraphQL query-ID compatibility failures
       const urls = [
         `https://x.com/i/api/1.1/users/show.json?screen_name=${encodeURIComponent(cleanUsername)}`,
         `https://api.twitter.com/1.1/users/show.json?screen_name=${encodeURIComponent(cleanUsername)}`,
@@ -172,13 +199,18 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             headers: this.getHeaders(),
           });
 
+          if ([401, 403, 429].includes(response.status)) {
+            const error = `HTTP ${response.status}`;
+            return { success: false, error, errorCode: classifyReadError(error, response.status) };
+          }
+
           if (!response.ok) {
             const text = await response.text();
             if (response.status === 404) {
-              return { success: false, error: `User @${cleanUsername} not found` };
+              return { success: false, error: `User @${cleanUsername} not found`, errorCode: 'unavailable' };
             }
-            lastError = `HTTP ${response.status}: ${text.slice(0, 200)}`;
-            continue;
+            const error = `HTTP ${response.status}: ${text.slice(0, 200)}`;
+            return { success: false, error, errorCode: classifyReadError(error, response.status) };
           }
 
           const data = (await response.json()) as {
@@ -199,6 +231,7 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             userId,
             username: data.screen_name ?? cleanUsername,
             name: data.name,
+            profile: data as Record<string, unknown>,
           };
         } catch (error) {
           lastError = error instanceof Error ? error.message : String(error);

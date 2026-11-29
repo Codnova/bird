@@ -62,6 +62,31 @@ describe('runtime-query-ids', () => {
     expect(parsed.ids?.SearchTimeline).toBe('EEE');
   });
 
+  it('retains known but undiscovered IDs when refreshing part of a populated cache', async () => {
+    const cacheDir = path.join(os.tmpdir(), `bird-test-${randomUUID()}`);
+    await mkdir(cacheDir, { recursive: true });
+    const cachePath = path.join(cacheDir, 'query-ids.json');
+    await writeFile(
+      cachePath,
+      JSON.stringify({
+        fetchedAt: new Date(0).toISOString(),
+        ttlMs: 1,
+        ids: { CreateTweet: 'OLD', ListLatestTweetsTimeline: 'LIST', UserTweets: 'USER' },
+        discovery: { pages: [], bundles: [] },
+      }),
+    );
+    const fetchMock = vi.fn(async (url: string | URL) =>
+      String(url).startsWith('https://x.com/')
+        ? new Response('<script src="https://abs.twimg.com/responsive-web/client-web/main.test.js"></script>')
+        : new Response('e.exports={queryId:"NEW",operationName:"CreateTweet"}'),
+    );
+    const store = createRuntimeQueryIdStore({ cachePath, fetchImpl: fetchMock as unknown as typeof fetch });
+    const info = await store.refresh(['CreateTweet', 'UserTweets'], { force: true });
+    expect(info?.snapshot.ids).toEqual({ CreateTweet: 'NEW', ListLatestTweetsTimeline: 'LIST', UserTweets: 'USER' });
+    store.clearMemory();
+    expect(await store.getQueryId('ListLatestTweetsTimeline')).toBe('LIST');
+  });
+
   it('uses env cache path override and returns fresh snapshot without refreshing', async () => {
     const cacheDir = path.join(os.tmpdir(), `bird-test-${randomUUID()}`);
     await mkdir(cacheDir, { recursive: true });

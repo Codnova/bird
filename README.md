@@ -12,6 +12,10 @@ Bots are not welcome on X/Twitter. If you absolutely have to, use browser automa
 
 ## Install
 
+**Codnova fork:** X Intelligence uses this maintained fork, not the upstream registry package. For installation, see [Maintaining the Codnova fork](#maintaining-the-codnova-fork). The fork-specific `profile` and `--capture-page` contracts are not guaranteed to exist in upstream Bird.
+
+The following commands install the upstream package, not the maintained dependency:
+
 ```bash
 npm install -g @steipete/bird
 # or
@@ -52,6 +56,9 @@ bird thread 1234567890123456789 --max-pages 3 --json
 bird search "from:steipete" -n 5
 bird mentions -n 5
 bird mentions --user @steipete -n 5
+
+# Account profile without reading the timeline
+bird profile @steipete --json
 
 # User tweets (profile timeline)
 bird user-tweets @steipete -n 20
@@ -179,6 +186,7 @@ Fields:
 - `bird thread <tweet-id-or-url> [--all] [--max-pages n] [--cursor string] [--delay ms] [--author-chain] [--author-only] [--rooted-thread] [--thread-meta] [--json]` — show the full conversation thread; `--author-chain` filters to the author's connected self-reply chain; `--author-only` includes all tweets from the target tweet's author; `--rooted-thread` keeps the reply chain from root through the target and descendants; `--thread-meta` adds thread position metadata fields.
 - `bird search "<query>" [-n count] [--all] [--max-pages n] [--cursor string] [--json]` — search for tweets matching a query; `--max-pages` requires `--all` or `--cursor`.
 - `bird mentions [-n count] [--user @handle] [--json]` — find tweets mentioning a user (defaults to the authenticated user).
+- `bird profile <@handle> [--json]` — standalone account lookup, includes stable account ID and raw profile data; does not fetch posts.
 - `bird user-tweets <@handle> [-n count] [--cursor string] [--max-pages n] [--delay ms] [--json]` — get tweets from a user's profile timeline.
 - `bird bookmarks [-n count] [--folder-id id] [--all] [--max-pages n] [--cursor string] [--expand-root-only] [--author-chain] [--author-only] [--full-chain-only] [--include-ancestor-branches] [--include-parent] [--thread-meta] [--sort-chronological] [--json]` — list your bookmarked tweets (or a specific bookmark folder); expansion flags control thread context; `--max-pages` requires `--all` or `--cursor`.
 - `bird unbookmark <tweet-id-or-url...>` — remove one or more bookmarks by tweet ID or URL.
@@ -278,6 +286,28 @@ Environment shortcuts:
 - When using `--json` with pagination (`--all`, `--cursor`, `--max-pages`, or for `user-tweets` when `-n > 20`), output is `{ tweets, nextCursor }`.
 - `read` returns full text for Notes and Articles when present.
 - Use `--plain` for stable, script-friendly output (no emoji, no color).
+
+### Capture mode (Codnova fork)
+
+For archive software, use `--capture-page` with `list-timeline`, `user-tweets`, `bookmarks` (including folders), or `search`. Example:
+
+```bash
+bird user-tweets @handle --count 20 --capture-page --json-full
+bird bookmarks --capture-page --cursor "<previous cursor>" --json
+```
+
+Capture mode always prints one JSON object and reads one **whole** upstream timeline page; the count is a request-size hint, not a cap on returned records. It overrides multi-page options and ignores bookmark expansion/filtering flags to preserve actual bookmark membership. Compatibility retries may require additional upstream calls; handle lookup also precedes a user timeline read. Keep ordinary commands for count-limited or expanded output.
+
+| `pageOutcome` | Meaning |
+| --- | --- |
+| `continuation` | A recognized complete page and a new nonempty `nextCursor`; the tweet array can be empty. |
+| `terminal` | Recognized complete page with evidence of the end, not simply an empty result; `nextCursor` is null. |
+| `stalled` | The upstream bottom cursor repeated the requested cursor. The repeated value is preserved for diagnosis. Never certify completion. |
+| `invalid` | Missing, unrecognized, conflicting or incomplete page; or request failure. Never certify completion or checkpoint past this page. |
+
+The envelope is `{ tweets, nextCursor, pageOutcome }`. Invalid results exit nonzero and also print a redacted `error` and `errorCode`: `rate_limit`, `auth`, `access_denied`, `unavailable` or `upstream`. Stalled and parser-invalid results include a bounded `pageDiagnostic` of reasons and counts, without upstream body text. A stalled result exits zero because the response was readable, but its status must not be interpreted as successful completion. Preserve any observed posts separately from a confirmed cursor checkpoint. Only a proven terminal complete bookmark scan may reconcile removals.
+
+`bird profile <handle> --json` returns `{ id, handle, name, raw }` on success. A failure returns `{ error, errorCode }` and exits nonzero.
 
 ### JSON Schema
 
@@ -400,6 +430,8 @@ fnm exec --using=24.18.0 corepack pnpm@10 test
 fnm exec --using=24.18.0 corepack pnpm@10 run build:dist
 fnm exec --using=24.18.0 corepack pnpm@10 pack
 ```
+
+Use a clean source checkout at the archive's pinned Bird revision. Record the full `git rev-parse HEAD` and SHA-256 of the inspected tarball (`sha256sum <tarball>`); a package version by itself does not identify fork-only changes. Do not compile into the running service's linked checkout during isolated verification. Build and package in a separate checkout, then verify `profile --help` and `bookmarks --help` (including `--capture-page`).
 
 Inspect the generated tarball before installing it. A release package must contain `package.json`, `dist/cli.js`, required `dist/` assets, `README.md`, `CHANGELOG.md`, and `LICENSE`; its metadata must name this Codnova repository and declare the `bird` binary. Install only an inspected local tarball into the intended npm prefix. If installation or validation fails, leave collection paused and repair the local tarball/build; do not silently fall back to a public npm package.
 
