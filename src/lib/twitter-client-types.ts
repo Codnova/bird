@@ -329,10 +329,16 @@ export type SearchResult = (
       /** Cursor for fetching the next page of results */
       nextCursor?: string;
     }
-) & { pageOutcome?: PageOutcome; errorCode?: ErrorCode; pageDiagnostic?: PageDiagnostic };
+) & {
+  pageOutcome?: PageOutcome;
+  errorCode?: ErrorCode;
+  pageDiagnostic?: PageDiagnostic;
+  owner?: { id: string; handle: string };
+};
 
 export interface CurrentUserResult {
   success: boolean;
+  errorCode?: ErrorCode;
   user?: {
     id: string;
     username: string;

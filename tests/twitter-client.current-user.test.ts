@@ -3,6 +3,7 @@ import { TwitterClient } from '../src/lib/twitter-client.js';
 import { validCookies } from './twitter-client-fixtures.js';
 
 const originalFetch = global.fetch;
+const account = { user_id: '12345', screen_name: 'tester', name: 'Test User', is_auth_valid: true };
 
 afterEach(() => {
   global.fetch = originalFetch;
@@ -17,120 +18,73 @@ describe('TwitterClient getCurrentUser', () => {
     global.fetch = mockFetch as unknown as typeof fetch;
   });
 
-  it('returns mapped user details when present', async () => {
-    mockFetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        user_id: '12345',
-        screen_name: 'tester',
-        name: 'Test User',
-      }),
-    });
-
-    const client = new TwitterClient({ cookies: validCookies });
-    const result = await client.getCurrentUser();
-
-    expect(result.success).toBe(true);
-    expect(result.user).toEqual({ id: '12345', username: 'tester', name: 'Test User' });
-    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('account/settings'), expect.any(Object));
+  it('identifies the single auth-valid account from the authenticated account list', async () => {
+    mockFetch.mockResolvedValue(Response.json({ users: [account] }));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result).toEqual({ success: true, user: { id: '12345', username: 'tester', name: 'Test User' } });
+    expect(mockFetch).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('account/multi/list.json'),
+      expect.any(Object),
+    );
   });
 
-  it('returns error when response lacks identifiers', async () => {
-    mockFetch.mockImplementation(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ language: 'en' }),
-      text: async () => '{"language":"en"}',
-    }));
+  it.each([
+    { users: [] },
+    { users: [{ ...account, is_auth_valid: false }] },
+    { users: [account, { ...account, user_id: '999' }] },
+  ])('fails closed for absent, invalid or ambiguous authenticated accounts', async ({ users }) => {
+    mockFetch.mockResolvedValue(Response.json({ users }));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result).toMatchObject({ success: false, errorCode: 'auth' });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
 
-    const client = new TwitterClient({ cookies: validCookies });
-    const result = await client.getCurrentUser();
+  it('falls back to an authoritative account settings response after 404', async () => {
+    mockFetch.mockResolvedValueOnce(new Response('', { status: 404 })).mockResolvedValueOnce(Response.json(account));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result).toEqual({ success: true, user: { id: '12345', username: 'tester', name: 'Test User' } });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch.mock.calls[1][0]).toContain('account/settings');
+  });
 
+  it('accepts the authenticated verify_credentials id_str field', async () => {
+    mockFetch.mockImplementation(async (url: string) =>
+      url.includes('verify_credentials')
+        ? Response.json({ id_str: '999', screen_name: 'fixture' })
+        : new Response('', { status: 404 }),
+    );
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result.user).toEqual({ id: '999', username: 'fixture', name: 'fixture' });
+  });
+
+  it('returns error when response lacks identifiers and does not guess from HTML or public profiles', async () => {
+    mockFetch.mockImplementation(async () => Response.json({ language: 'en' }));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
     expect(result.success).toBe(false);
     expect(result.error).toContain('Could not');
+    expect(mockFetch.mock.calls.every(([url]) => String(url).includes('/api/') || String(url).includes('/1.1/'))).toBe(
+      true,
+    );
   });
 
-  it('surfaces HTTP errors', async () => {
-    mockFetch.mockImplementation(async () => ({
-      ok: false,
-      status: 401,
-      text: async () => 'Unauthorized',
-    }));
-
-    const client = new TwitterClient({ cookies: validCookies });
-    const result = await client.getCurrentUser();
-
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('HTTP 401');
+  it.each([
+    [401, 'auth'],
+    [403, 'access_denied'],
+    [429, 'rate_limit'],
+  ])('stops on HTTP %i without disclosing raw errors', async (status, errorCode) => {
+    mockFetch.mockResolvedValue(new Response('secret error body', { status: Number(status) }));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result).toEqual({ success: false, error: `HTTP ${status}`, errorCode });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('uses HTML fallback when API endpoints 404', async () => {
+  it('skips a legacy endpoint with invalid JSON', async () => {
     mockFetch
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '<html>"screen_name":"fallback","user_id":"999"</html>',
-      });
-
-    const client = new TwitterClient({ cookies: validCookies });
-    const result = await client.getCurrentUser();
-
-    expect(result.success).toBe(true);
-    expect(result.user?.username).toBe('fallback');
-    expect(result.user?.id).toBe('999');
-    expect(mockFetch).toHaveBeenCalledTimes(5);
-  });
-
-  it('skips an endpoint when JSON parsing fails', async () => {
-    mockFetch
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => {
-          throw new Error('bad json');
-        },
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          user_id: '12345',
-          screen_name: 'tester',
-          name: 'Test User',
-        }),
-      });
-
-    const client = new TwitterClient({ cookies: validCookies });
-    const result = await client.getCurrentUser();
-
-    expect(result.success).toBe(true);
-    expect(result.user).toEqual({ id: '12345', username: 'tester', name: 'Test User' });
-    expect(mockFetch).toHaveBeenCalledTimes(2);
-  });
-
-  it('continues on fetch errors and still succeeds via HTML fallback', async () => {
-    mockFetch
-      .mockRejectedValueOnce(new Error('boom'))
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockResolvedValueOnce({ ok: false, status: 404, text: async () => 'not found' })
-      .mockRejectedValueOnce(new Error('settings boom'))
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => '<html>"screen_name":"fallback","user_id":"999"</html>',
-      });
-
-    const client = new TwitterClient({ cookies: validCookies });
-    const result = await client.getCurrentUser();
-
-    expect(result.success).toBe(true);
-    expect(result.user?.username).toBe('fallback');
-    expect(result.user?.id).toBe('999');
+      .mockResolvedValueOnce(new Response('', { status: 404 }))
+      .mockResolvedValueOnce(new Response('bad json'))
+      .mockResolvedValueOnce(Response.json(account));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result.user?.id).toBe('12345');
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 });

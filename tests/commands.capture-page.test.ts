@@ -8,6 +8,7 @@ import { registerBookmarksCommand } from '../src/commands/bookmarks.js';
 import { registerListsCommand } from '../src/commands/lists.js';
 import { registerSearchCommands } from '../src/commands/search.js';
 import { registerUserTweetsCommand } from '../src/commands/user-tweets.js';
+import { registerUserCommands } from '../src/commands/users.js';
 import { validCookies } from './twitter-client-fixtures.js';
 
 const ctx = {
@@ -15,6 +16,7 @@ const ctx = {
   resolveQuoteDepthFromOptions: () => undefined,
   resolveCredentialsFromOptions: async () => ({ cookies: validCookies, warnings: [] }),
   p: () => '',
+  l: () => '',
 } as unknown as CliContext;
 
 const source = [
@@ -34,12 +36,20 @@ const source = [
     wrap: (instructions: unknown) => ({ bookmark_timeline_v2: { timeline: { instructions } } }),
   },
   {
+    name: 'likes',
+    args: [],
+    wrap: (instructions: unknown) => ({
+      user: { result: { rest_id: '100', timeline: { timeline: { instructions } } } },
+    }),
+  },
+  {
     name: 'search',
     args: ['from:fixture'],
     wrap: (instructions: unknown) => ({ search_by_raw_query: { search_timeline: { timeline: { instructions } } } }),
   },
 ];
 
+const identity = { users: [{ user_id: '100', screen_name: 'fixture', is_auth_valid: true }] };
 const profile = { user: { result: { rest_id: '100', legacy: { screen_name: 'fixture', name: 'Fixture' } } } };
 const tweet = (id: string, wrapped = false) => {
   const result = {
@@ -143,15 +153,16 @@ function buildProgram() {
   registerListsCommand(program, ctx);
   registerSearchCommands(program, ctx);
   registerUserTweetsCommand(program, ctx);
+  registerUserCommands(program, ctx);
   return program;
 }
 
 describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
   it.each(cases)('$name page result', async (fixture) => {
     const upstream = vi.fn(async (url: string) =>
-      Response.json({
-        data: url.includes('/UserByScreenName?') ? profile : wrap(fixture.instructions),
-      }),
+      url.includes('account/multi/list.json')
+        ? Response.json(identity)
+        : Response.json({ data: url.includes('/UserByScreenName?') ? profile : wrap(fixture.instructions) }),
     );
     vi.stubGlobal('fetch', upstream);
     const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -168,7 +179,7 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
       '--cursor',
       'prior',
     ]);
-    expect(upstream).toHaveBeenCalledTimes(name === 'user-tweets' ? 2 : 1);
+    expect(upstream).toHaveBeenCalledTimes(name === 'user-tweets' || name === 'likes' ? 2 : 1);
     expect(stdout).toHaveBeenCalledTimes(1);
     const raw = stdout.mock.calls[0][0] as string;
     const result = JSON.parse(raw);
@@ -177,18 +188,26 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     expect(result.tweets).toHaveLength(fixture.expectedCount);
     expect(process.exitCode).toBe(fixture.code);
     expect(result.pageDiagnostic !== undefined).toBe(fixture.outcome === 'stalled' || fixture.outcome === 'invalid');
+    expect(result.owner).toEqual(
+      name === 'likes' && fixture.code === undefined ? { id: '100', handle: 'fixture' } : undefined,
+    );
+    delete result.owner;
+    const comparable = name === 'likes' ? JSON.stringify(result, null, 2) : raw;
     const fixtureName = `${fixture.name}.json`;
     const fixturePath = join(import.meta.dirname, 'fixtures', 'capture-page', fixtureName);
     if (process.env.BIRD_UPDATE_CAPTURE_FIXTURES === '1') {
       mkdirSync(join(import.meta.dirname, 'fixtures', 'capture-page'), { recursive: true });
-      writeFileSync(fixturePath, `${raw}\n`);
+      writeFileSync(fixturePath, `${comparable}\n`);
     }
-    expect(`${raw}\n`).toBe(readFileSync(fixturePath, 'utf8'));
+    expect(`${comparable}\n`).toBe(readFileSync(fixturePath, 'utf8'));
   });
 
   it('refreshes and retries only a compatibility failure', async () => {
     let timelineCalls = 0;
     const upstream = vi.fn(async (url: string) => {
+      if (url.includes('account/multi/list.json')) {
+        return Response.json(identity);
+      }
       if (url.includes('/UserByScreenName?')) {
         return Response.json({ data: profile });
       }
@@ -208,6 +227,9 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
   it('does not allow an earlier 404 to mask a later GraphQL rate limit', async () => {
     let timelineCalls = 0;
     const upstream = vi.fn(async (url: string) => {
+      if (url.includes('account/multi/list.json')) {
+        return Response.json(identity);
+      }
       if (url.includes('/UserByScreenName?')) {
         return Response.json({ data: profile });
       }
@@ -242,6 +264,118 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     expect(raw).not.toContain('synthetic-secret-never-log');
     expect(process.exitCode).toBe(1);
     expect(upstream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('authenticated identity CLI', () => {
+  it('prints only authenticated identity in whoami JSON', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(identity)),
+    );
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'whoami', '--json']);
+    expect(JSON.parse(stdout.mock.calls[0][0] as string)).toEqual({ id: '100', handle: 'fixture', name: 'fixture' });
+    expect(process.exitCode).toBeUndefined();
+  });
+  it('returns a redacted authentication error for invalid session', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('secret credentials', { status: 401 })),
+    );
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'whoami', '--json']);
+    expect(JSON.parse(stdout.mock.calls[0][0] as string)).toEqual({
+      error: 'HTTP 401: Authentication failed',
+      errorCode: 'auth',
+    });
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('owner-only Likes capture', () => {
+  it('requires the configured owner to match authenticated account before accessing likes', async () => {
+    const upstream = vi.fn(async () => Response.json(identity));
+    vi.stubGlobal('fetch', upstream);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'likes', '--capture-page', '--owner-handle', 'other']);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(stdout.mock.calls[0][0] as string)).toMatchObject({
+      pageOutcome: 'invalid',
+      errorCode: 'access_denied',
+      tweets: [],
+      nextCursor: null,
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('blocks a response explicitly belonging to another user', async () => {
+    const upstream = vi.fn(async (url: string) =>
+      url.includes('account/multi/list.json')
+        ? Response.json(identity)
+        : Response.json({
+            data: { user: { result: { rest_id: '999', timeline: { timeline: { instructions: [terminal] } } } } },
+          }),
+    );
+    vi.stubGlobal('fetch', upstream);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'likes', '--capture-page']);
+    expect(JSON.parse(stdout.mock.calls[0][0] as string)).toMatchObject({
+      pageOutcome: 'invalid',
+      errorCode: 'access_denied',
+      tweets: [],
+      nextCursor: null,
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('honors the one-page contract and cursor even with --all', async () => {
+    const upstream = vi.fn(async (url: string) =>
+      url.includes('account/multi/list.json')
+        ? Response.json(identity)
+        : Response.json({
+            data: {
+              user: {
+                result: {
+                  rest_id: '100',
+                  timeline: { timeline: { instructions: [add(tweet('101'), tweet('102'), cursor('next'))] } },
+                },
+              },
+            },
+          }),
+    );
+    vi.stubGlobal('fetch', upstream);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync([
+      'node',
+      'bird',
+      'likes',
+      '--all',
+      '--max-pages',
+      '1',
+      '--count',
+      '1',
+      '--capture-page',
+      '--cursor',
+      'prior',
+      '--owner-handle',
+      '@Fixture',
+    ]);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(new URL(upstream.mock.calls[1][0]).searchParams.get('variables') ?? '{}')).toMatchObject({
+      userId: '100',
+      cursor: 'prior',
+      count: 1,
+    });
+    const payload = JSON.parse(stdout.mock.calls[0][0] as string);
+    expect(payload).toMatchObject({
+      pageOutcome: 'continuation',
+      nextCursor: 'next',
+      owner: { id: '100', handle: 'fixture' },
+    });
+    expect(payload.tweets).toHaveLength(2);
   });
 });
 

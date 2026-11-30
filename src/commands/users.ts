@@ -1,4 +1,5 @@
 import type { Command } from 'commander';
+import { printCaptureFailure, printCaptureResult, safeCaptureError } from '../cli/capture-page.js';
 import type { CliContext } from '../cli/shared.js';
 import { normalizeHandle } from '../lib/normalize-handle.js';
 import { TwitterClient } from '../lib/twitter-client.js';
@@ -232,11 +233,18 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
     .option('--all', 'Fetch all likes (paged)')
     .option('--max-pages <number>', 'Stop after N pages when using --all')
     .option('--cursor <string>', 'Resume pagination from a cursor')
+    .option(
+      '--capture-page',
+      'Fetch exactly one whole upstream page with explicit JSON outcome and authenticated owner',
+    )
+    .option('--owner-handle <handle>', 'Require the signed-in account to match this handle (or BIRD_OWNER_HANDLE)')
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
     .action(
       async (cmdOpts: {
         count?: string;
+        capturePage?: boolean;
+        ownerHandle?: string;
         json?: boolean;
         jsonFull?: boolean;
         all?: boolean;
@@ -246,7 +254,12 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
         const opts = program.opts();
         const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
         const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
+        const capturePage = Boolean(cmdOpts.capturePage);
         const count = Number.parseInt(cmdOpts.count || '20', 10);
+        if (capturePage && (!Number.isInteger(count) || count <= 0)) {
+          printCaptureFailure('Invalid --count. Expected a positive integer.');
+          return;
+        }
         const maxPages = cmdOpts.maxPages ? Number.parseInt(cmdOpts.maxPages, 10) : undefined;
 
         const { cookies, warnings } = await ctx.resolveCredentialsFromOptions(opts);
@@ -256,11 +269,15 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
         }
 
         if (!cookies.authToken || !cookies.ct0) {
+          if (capturePage) {
+            printCaptureFailure('Missing required credentials', 'auth');
+            return;
+          }
           console.error(`${ctx.p('err')}Missing required credentials`);
           process.exit(1);
         }
 
-        const usePagination = cmdOpts.all || cmdOpts.cursor;
+        const usePagination = capturePage || cmdOpts.all || cmdOpts.cursor;
         if (maxPages !== undefined && !usePagination) {
           console.error(`${ctx.p('err')}--max-pages requires --all or --cursor.`);
           process.exit(1);
@@ -270,17 +287,29 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
           process.exit(1);
         }
         if (maxPages !== undefined && (!Number.isFinite(maxPages) || maxPages <= 0)) {
+          if (capturePage) {
+            printCaptureFailure('Invalid --max-pages. Expected a positive integer.');
+            return;
+          }
           console.error(`${ctx.p('err')}Invalid --max-pages. Expected a positive integer.`);
           process.exit(1);
         }
 
         const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
         const includeRaw = cmdOpts.jsonFull ?? false;
-        const timelineOptions = { includeRaw };
-        const paginationOptions = { includeRaw, maxPages, cursor: cmdOpts.cursor };
-        const result = usePagination
-          ? await client.getAllLikes(paginationOptions)
-          : await client.getLikes(count, timelineOptions);
+        const ownerHandle = cmdOpts.ownerHandle ?? process.env.BIRD_OWNER_HANDLE;
+        const timelineOptions = { includeRaw, ownerHandle };
+        const paginationOptions = { includeRaw, ownerHandle, maxPages, cursor: cmdOpts.cursor };
+        const result = capturePage
+          ? await client.getLikes(count, { ...timelineOptions, capturePage, cursor: cmdOpts.cursor })
+          : usePagination
+            ? await client.getAllLikes(paginationOptions)
+            : await client.getLikes(count, timelineOptions);
+
+        if (capturePage) {
+          printCaptureResult(result);
+          return;
+        }
 
         if (result.success) {
           const isJson = Boolean(cmdOpts.json || cmdOpts.jsonFull);
@@ -299,7 +328,8 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
   program
     .command('whoami')
     .description('Show which Twitter account the current credentials belong to')
-    .action(async () => {
+    .option('--json', 'Output authenticated account identity as JSON')
+    .action(async (cmdOpts: { json?: boolean }) => {
       const opts = program.opts();
       const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
       const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
@@ -311,6 +341,11 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
       }
 
       if (!cookies.authToken || !cookies.ct0) {
+        if (cmdOpts.json) {
+          console.log(JSON.stringify(safeCaptureError('Missing required credentials', 'auth')));
+          process.exitCode = 1;
+          return;
+        }
         console.error(`${ctx.p('err')}Missing required credentials`);
         process.exit(1);
       }
@@ -324,6 +359,17 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
 
       const credentialSource = cookies.source ?? 'env/auto-detected cookies';
 
+      if (cmdOpts.json) {
+        if (result.success && result.user) {
+          console.log(JSON.stringify({ id: result.user.id, handle: result.user.username, name: result.user.name }));
+        } else {
+          console.log(
+            JSON.stringify(safeCaptureError(result.error ?? 'Could not determine current user', result.errorCode)),
+          );
+          process.exitCode = 1;
+        }
+        return;
+      }
       if (result.success && result.user) {
         console.log(`${ctx.l('user')}@${result.user.username} (${result.user.name})`);
         console.log(`${ctx.l('userId')}${result.user.id}`);

@@ -2,6 +2,9 @@
 
 ## Unreleased — Codnova fork
 
+- Resolve signed-in identity from the authenticated account list with fail-closed ambiguity handling; add `whoami --json`.
+- Add owner-only `likes --capture-page` with complete-page outcomes, authenticated stable owner identity on each successful page, and optional expected handle guard.
+
 - Added standalone read-only `profile` command with account ID, handle and raw profile JSON.
 - Added `--capture-page` on Lists, user timelines, bookmarks and search for whole-page reads and explicit continuation, terminal, stalled or invalid outcomes. Ordinary display limits and paginated JSON remain unchanged.
 - Preserve rate-limit, authentication and access-denied outcomes when looking up accounts and capturing pages. Never treat those as unavailable profiles or retry compatibility fallbacks. Invalid capture output is redacted and includes bounded parser diagnostics where available.

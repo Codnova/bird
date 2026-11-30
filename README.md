@@ -190,7 +190,7 @@ Fields:
 - `bird user-tweets <@handle> [-n count] [--cursor string] [--max-pages n] [--delay ms] [--json]` — get tweets from a user's profile timeline.
 - `bird bookmarks [-n count] [--folder-id id] [--all] [--max-pages n] [--cursor string] [--expand-root-only] [--author-chain] [--author-only] [--full-chain-only] [--include-ancestor-branches] [--include-parent] [--thread-meta] [--sort-chronological] [--json]` — list your bookmarked tweets (or a specific bookmark folder); expansion flags control thread context; `--max-pages` requires `--all` or `--cursor`.
 - `bird unbookmark <tweet-id-or-url...>` — remove one or more bookmarks by tweet ID or URL.
-- `bird likes [-n count] [--all] [--max-pages n] [--cursor string] [--json] [--json-full]` — list your liked tweets; `--max-pages` requires `--all` or `--cursor`.
+- `bird likes [-n count] [--all] [--max-pages n] [--cursor string] [--capture-page] [--owner-handle handle] [--json] [--json-full]` — list your liked tweets; `--max-pages` requires `--all` or `--cursor`.
 - `bird news [-n count] [--ai-only] [--with-tweets] [--tweets-per-item n] [--for-you] [--news-only] [--sports] [--entertainment] [--trending-only] [--json]` — fetch news and trending topics from X's Explore tabs.
 - `bird trending` — alias for `news` command.
 - `bird lists [--member-of] [-n count] [--json]` — list your lists (owned or memberships).
@@ -198,7 +198,7 @@ Fields:
 - `bird following [--user <userId>] [-n count] [--cursor string] [--all] [--max-pages n] [--json]` — list users that you (or another user) follow; `--max-pages` requires `--all`.
 - `bird followers [--user <userId>] [-n count] [--cursor string] [--all] [--max-pages n] [--json]` — list users that follow you (or another user); `--max-pages` requires `--all`.
 - `bird about <@handle> [--json]` — get account origin and location information for a user.
-- `bird whoami` — print which Twitter account your cookies belong to.
+- `bird whoami [--json]` — print the authenticated account associated with your cookies.
 - `bird check` — show which credentials are available and where they were sourced from.
 
 Bookmarks flags:
@@ -289,11 +289,12 @@ Environment shortcuts:
 
 ### Capture mode (Codnova fork)
 
-For archive software, use `--capture-page` with `list-timeline`, `user-tweets`, `bookmarks` (including folders), or `search`. Example:
+For archive software, use `--capture-page` with `list-timeline`, `user-tweets`, `bookmarks` (including folders), `likes`, or `search`. Example:
 
 ```bash
 bird user-tweets @handle --count 20 --capture-page --json-full
 bird bookmarks --capture-page --cursor "<previous cursor>" --json
+bird likes --all --max-pages 1 --capture-page --json-full --owner-handle "<your handle>"
 ```
 
 Capture mode always prints one JSON object and reads one **whole** upstream timeline page; the count is a request-size hint, not a cap on returned records. It overrides multi-page options and ignores bookmark expansion/filtering flags to preserve actual bookmark membership. Compatibility retries may require additional upstream calls; handle lookup also precedes a user timeline read. Keep ordinary commands for count-limited or expanded output.
@@ -305,7 +306,11 @@ Capture mode always prints one JSON object and reads one **whole** upstream time
 | `stalled` | The upstream bottom cursor repeated the requested cursor. The repeated value is preserved for diagnosis. Never certify completion. |
 | `invalid` | Missing, unrecognized, conflicting or incomplete page; or request failure. Never certify completion or checkpoint past this page. |
 
-The envelope is `{ tweets, nextCursor, pageOutcome }`. Invalid results exit nonzero and also print a redacted `error` and `errorCode`: `rate_limit`, `auth`, `access_denied`, `unavailable` or `upstream`. Stalled and parser-invalid results include a bounded `pageDiagnostic` of reasons and counts, without upstream body text. A stalled result exits zero because the response was readable, but its status must not be interpreted as successful completion. Preserve any observed posts separately from a confirmed cursor checkpoint. Only a proven terminal complete bookmark scan may reconcile removals.
+The envelope is `{ tweets, nextCursor, pageOutcome }`. Invalid results exit nonzero and also print a redacted `error` and `errorCode`: `rate_limit`, `auth`, `access_denied`, `unavailable` or `upstream`. Stalled and parser-invalid results include a bounded `pageDiagnostic` of reasons and counts, without upstream body text. A stalled result exits zero because the response was readable, but its status must not be interpreted as successful completion. Preserve any observed posts separately from a confirmed cursor checkpoint. Only a proven terminal complete bookmark or Likes scan may reconcile removals.
+
+Likes captures additionally include `owner: { id, handle }` on every valid page. This identity comes from authenticated account endpoints, not public profile lookup. Ambiguous/invalid sessions fail closed; an optional expected `--owner-handle` (or `BIRD_OWNER_HANDLE`) must match the authenticated handle before any Likes request. `--capture-page` takes precedence over `--all` and `--max-pages`. Persist and compare the stable owner ID on each page before accepting Likes membership or resuming reconciliation.
+
+`bird whoami --json` returns `{ id, handle, name }` from the authenticated endpoints. It exits nonzero with a redacted `{ error, errorCode }` if the account cannot be determined.
 
 `bird profile <handle> --json` returns `{ id, handle, name, raw }` on success. A failure returns `{ error, errorCode }` and exits nonzero.
 
@@ -431,7 +436,7 @@ fnm exec --using=24.18.0 corepack pnpm@10 run build:dist
 fnm exec --using=24.18.0 corepack pnpm@10 pack
 ```
 
-Use a clean source checkout at the archive's pinned Bird revision. Record the full `git rev-parse HEAD` and SHA-256 of the inspected tarball (`sha256sum <tarball>`); a package version by itself does not identify fork-only changes. Do not compile into the running service's linked checkout during isolated verification. Build and package in a separate checkout, then verify `profile --help` and `bookmarks --help` (including `--capture-page`).
+Use a clean source checkout at the archive's pinned Bird revision. Record the full `git rev-parse HEAD` and SHA-256 of the inspected tarball (`sha256sum <tarball>`); a package version by itself does not identify fork-only changes. Do not compile into the running service's linked checkout during isolated verification. Build and package in a separate checkout, then verify `profile --help`, `whoami --help`, `bookmarks --help`, and `likes --help` (including `--capture-page`).
 
 Inspect the generated tarball before installing it. A release package must contain `package.json`, `dist/cli.js`, required `dist/` assets, `README.md`, `CHANGELOG.md`, and `LICENSE`; its metadata must name this Codnova repository and declare the `bird` binary. Install only an inspected local tarball into the intended npm prefix. If installation or validation fails, leave collection paused and repair the local tarball/build; do not silently fall back to a public npm package.
 

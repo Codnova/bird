@@ -16,7 +16,11 @@ export function safeCaptureError(
     'Missing or empty timeline instructions',
     'Unrecognized, incomplete or conflicting timeline instructions',
     'Missing capture result',
+    'Authenticated account does not match configured owner',
+    'Authenticated account does not match Likes response',
+    'Authenticated account is missing or ambiguous',
     'Invalid --count. Expected a positive integer.',
+    'Invalid --max-pages. Expected a positive integer.',
   ]);
   if (knownMessages.has(error)) {
     return { error, errorCode };
@@ -44,6 +48,7 @@ export function printCaptureResult(result: SearchResult): void {
         tweets: result.tweets ?? [],
         nextCursor: result.nextCursor ?? null,
         pageOutcome: result.pageOutcome ?? 'invalid',
+        ...(result.success && result.owner ? { owner: result.owner } : {}),
         ...(result.pageDiagnostic ? { pageDiagnostic: result.pageDiagnostic } : {}),
         ...(result.success ? {} : safeCaptureError(result.error, result.errorCode)),
       },
