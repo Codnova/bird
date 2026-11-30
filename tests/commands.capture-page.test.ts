@@ -189,7 +189,9 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     expect(process.exitCode).toBe(fixture.code);
     expect(result.pageDiagnostic !== undefined).toBe(fixture.outcome === 'stalled' || fixture.outcome === 'invalid');
     expect(result.owner).toEqual(
-      name === 'likes' && fixture.code === undefined ? { id: '100', handle: 'fixture' } : undefined,
+      name === 'likes' && (fixture.code === undefined || fixture.expectedCount > 0)
+        ? { id: '100', handle: 'fixture' }
+        : undefined,
     );
     delete result.owner;
     const comparable = name === 'likes' ? JSON.stringify(result, null, 2) : raw;
@@ -295,7 +297,93 @@ describe('authenticated identity CLI', () => {
   });
 });
 
+const opaqueEntry = (id: string, tweetResults: Record<string, unknown> = {}) => ({
+  entryId: `tweet-${id}`,
+  sortIndex: '1010',
+  content: {
+    __typename: 'TimelineTimelineItem',
+    entryType: 'TimelineTimelineItem',
+    itemContent: {
+      __typename: 'TimelineTweet',
+      itemType: 'TimelineTweet',
+      tweetDisplayType: 'Tweet',
+      tweet_results: tweetResults,
+    },
+  },
+});
+
+async function captureOwnerFixture(instructions: unknown[], sourceName = 'likes') {
+  const upstream = vi.fn(async (url: string) => {
+    if (url.includes('account/multi/list.json')) {
+      return Response.json(identity);
+    }
+    const sourceSpec = source.find((s) => s.name === sourceName);
+    return Response.json({ data: sourceSpec?.wrap(instructions) });
+  });
+  vi.stubGlobal('fetch', upstream);
+  const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await buildProgram().parseAsync(['node', 'bird', sourceName, '--capture-page', '--json-full']);
+  return JSON.parse(stdout.mock.calls[0][0] as string);
+}
+
 describe('owner-only Likes capture', () => {
+  it('preserves explicit opaque memberships without inventing a post or losing a continuation', async () => {
+    const payload = await captureOwnerFixture([add(tweet('101'), opaqueEntry('102'), cursor('next'))]);
+    expect(payload).toMatchObject({
+      pageOutcome: 'continuation',
+      nextCursor: 'next',
+      owner: { id: '100', handle: 'fixture' },
+      unavailablePostIds: ['102'],
+    });
+    expect(payload.tweets.map((t: { id: string }) => t.id)).toEqual(['101']);
+    expect(process.exitCode).toBeUndefined();
+  });
+  it('counts a placeholder-only page as observed membership with terminal evidence', async () => {
+    const payload = await captureOwnerFixture([add(opaqueEntry('102')), terminal]);
+    expect(payload).toMatchObject({
+      pageOutcome: 'terminal',
+      nextCursor: null,
+      tweets: [],
+      unavailablePostIds: ['102'],
+      owner: { id: '100', handle: 'fixture' },
+    });
+    expect(process.exitCode).toBeUndefined();
+  });
+  it('uses a mapped post instead of an opaque duplicate', async () => {
+    const payload = await captureOwnerFixture([
+      add(opaqueEntry('102'), tweet('102'), opaqueEntry('102'), cursor('next')),
+    ]);
+    expect(payload).toMatchObject({ pageOutcome: 'continuation', nextCursor: 'next' });
+    expect(payload.unavailablePostIds).toBeUndefined();
+    expect(payload.tweets.map((t: { id: string }) => t.id)).toEqual(['102']);
+  });
+  it.each([
+    { entry: opaqueEntry('nonnumeric'), description: 'nonnumeric ID' },
+    { entry: opaqueEntry('102', { result: null }), description: 'null result' },
+    { entry: { ...tweet('103'), entryId: 'tweet-102' }, description: 'contradictory ID' },
+    {
+      entry: { entryId: 'tweet-102', content: { itemContent: { tweet_results: {} } } },
+      description: 'missing explicit shape',
+    },
+  ])('keeps unknown $description invalid and retains only trusted partial membership', async ({ entry }) => {
+    const payload = await captureOwnerFixture([add(tweet('101'), opaqueEntry('104'), entry, cursor('next'))]);
+    expect(payload).toMatchObject({
+      pageOutcome: 'invalid',
+      nextCursor: null,
+      errorCode: 'upstream',
+      owner: { id: '100', handle: 'fixture' },
+      unavailablePostIds: ['104'],
+    });
+    expect(payload.tweets.map((t: { id: string }) => t.id)).toEqual(['101']);
+    expect(process.exitCode).toBe(1);
+  });
+  it('does not silently accept an unreadable entry on other timelines', async () => {
+    const payload = await captureOwnerFixture([add(opaqueEntry('102'), cursor('next'))], 'bookmarks');
+    expect(payload).toMatchObject({ pageOutcome: 'invalid', nextCursor: null, tweets: [] });
+    expect(payload.owner).toBeUndefined();
+    expect(payload.unavailablePostIds).toBeUndefined();
+    expect(process.exitCode).toBe(1);
+  });
   it('requires the configured owner to match authenticated account before accessing likes', async () => {
     const upstream = vi.fn(async () => Response.json(identity));
     vi.stubGlobal('fetch', upstream);

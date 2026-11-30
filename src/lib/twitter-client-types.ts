@@ -334,6 +334,8 @@ export type SearchResult = (
   errorCode?: ErrorCode;
   pageDiagnostic?: PageDiagnostic;
   owner?: { id: string; handle: string };
+  /** IDs of explicit owner Likes entries whose post content is unavailable. */
+  unavailablePostIds?: string[];
 };
 
 export interface CurrentUserResult {

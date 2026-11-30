@@ -224,10 +224,15 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                   had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
                 };
               }
-              const captureResult = captureTimelinePage(instructions, pageCursor, {
-                quoteDepth: this.quoteDepth,
-                includeRaw,
-              });
+              const captureResult = captureTimelinePage(
+                instructions,
+                pageCursor,
+                {
+                  quoteDepth: this.quoteDepth,
+                  includeRaw,
+                },
+                true,
+              );
               return {
                 success: true as const,
                 tweets: captureResult.tweets ?? [],
@@ -286,7 +291,10 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
           );
         }
         if ('captureResult' in page && page.captureResult) {
-          return page.captureResult.success ? { ...page.captureResult, owner } : page.captureResult;
+          const result = page.captureResult;
+          return result.success || result.tweets?.length || result.unavailablePostIds?.length
+            ? { ...result, owner }
+            : result;
         }
         return identityFailure('Missing capture result', 'upstream');
       }

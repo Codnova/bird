@@ -72,6 +72,8 @@ export function readErrorCode(
   return classifyReadError(errors.map((error) => error.message).join(', '));
 }
 
+const TWEET_ENTRY_ID = /^tweet-([1-9]\d{0,19})$/;
+
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
@@ -81,6 +83,8 @@ export function captureTimelinePage(
   instructions: unknown,
   requestCursor: string | undefined,
   options: ParseTweetsOptions,
+  /** Only owner-bound Likes consumers preserve opaque membership IDs. */
+  allowUnavailableLikes = false,
 ): SearchResult {
   if (!Array.isArray(instructions) || instructions.length === 0) {
     return {
@@ -98,23 +102,25 @@ export function captureTimelinePage(
     };
   }
   const tweets = new Map<string, TweetData>();
+  const unavailable = new Set<string>();
   const bottoms = new Set<string>();
   let malformed = false;
   let entryCount = 0;
   let unknownEntryCount = 0;
   let hasPageTweets = false;
   let terminateBottom = false;
-  const visitTweetItem = (value: unknown, pageEvidence: boolean): boolean => {
+  const visitTweetItem = (value: unknown, pageEvidence: boolean, expectedId?: string): boolean => {
     const item = record(value);
     const result = record(record(item?.tweet_results)?.result);
     if (!result) {
       return false;
     }
     const tweet = mapTweetResult(unwrapTweetResult(result as GraphqlTweetResult), options);
-    if (!tweet) {
+    if (!tweet || (expectedId !== undefined && tweet.id !== expectedId)) {
       return false;
     }
     tweets.set(tweet.id, tweet);
+    unavailable.delete(tweet.id);
     hasPageTweets ||= pageEvidence;
     return true;
   };
@@ -147,7 +153,38 @@ export function captureTimelinePage(
       return;
     }
     if (content.itemContent !== undefined) {
-      if (!visitTweetItem(content.itemContent, pageEvidence)) {
+      const entryId =
+        allowUnavailableLikes && typeof item?.entryId === 'string' ? TWEET_ENTRY_ID.exec(item.entryId)?.[1] : undefined;
+      if (allowUnavailableLikes && typeof item?.entryId === 'string' && item.entryId.startsWith('tweet-') && !entryId) {
+        invalidEntry();
+        return;
+      }
+      const tweetItem = record(content.itemContent);
+      const results = record(tweetItem?.tweet_results);
+      // X emits this exact empty result for a known, but unreadable, liked post. Restrict
+      // acceptance to an explicit, direct TimelineTweet entry with an unambiguous ID.
+      if (
+        pageEvidence &&
+        entryId &&
+        content.entryType === 'TimelineTimelineItem' &&
+        content.__typename === 'TimelineTimelineItem' &&
+        content.item === undefined &&
+        content.items === undefined &&
+        content.cursorType === undefined &&
+        content.value === undefined &&
+        tweetItem?.itemType === 'TimelineTweet' &&
+        tweetItem.__typename === 'TimelineTweet' &&
+        tweetItem.tweetDisplayType === 'Tweet' &&
+        results &&
+        Object.keys(results).length === 0
+      ) {
+        if (!tweets.has(entryId)) {
+          unavailable.add(entryId);
+        }
+        hasPageTweets ||= pageEvidence;
+        return;
+      }
+      if (!visitTweetItem(content.itemContent, pageEvidence, entryId)) {
         invalidEntry();
       }
       return;
@@ -198,6 +235,7 @@ export function captureTimelinePage(
     }
   }
   const resultTweets = [...tweets.values()];
+  const opaqueMembership = unavailable.size > 0 ? { unavailablePostIds: [...unavailable] } : {};
   const diagnostic = (reason: PageDiagnostic['reason']): PageDiagnostic => ({
     reason,
     instructionCount: Math.min(instructions.length, 10_000),
@@ -214,6 +252,7 @@ export function captureTimelinePage(
     return {
       success: false,
       tweets: resultTweets,
+      ...opaqueMembership,
       pageOutcome: 'invalid',
       error: 'Unrecognized, incomplete or conflicting timeline instructions',
       errorCode: 'upstream',
@@ -231,10 +270,11 @@ export function captureTimelinePage(
     return {
       success: true,
       tweets: resultTweets,
+      ...opaqueMembership,
       nextCursor,
       pageOutcome: nextCursor === requestCursor ? 'stalled' : 'continuation',
       ...(nextCursor === requestCursor ? { pageDiagnostic: diagnostic('repeated_cursor') } : {}),
     };
   }
-  return { success: true, tweets: resultTweets, pageOutcome: 'terminal' };
+  return { success: true, tweets: resultTweets, ...opaqueMembership, pageOutcome: 'terminal' };
 }
