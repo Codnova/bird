@@ -7,6 +7,7 @@ import { registerHomeCommand } from '../commands/home.js';
 import { registerListsCommand } from '../commands/lists.js';
 import { registerNewsCommand } from '../commands/news.js';
 import { registerPostCommands } from '../commands/post.js';
+import { registerProfileCommand } from '../commands/profile.js';
 import { registerQueryIdsCommand } from '../commands/query-ids.js';
 import { registerReadCommands } from '../commands/read.js';
 import { registerSearchCommands } from '../commands/search.js';
@@ -36,6 +37,7 @@ export const KNOWN_COMMANDS = new Set([
   'list-timeline',
   'home',
   'user-tweets',
+  'profile',
   'news',
   'trending',
   'help',
@@ -150,6 +152,7 @@ export function createProgram(ctx: CliContext): Command {
   registerHomeCommand(program, ctx);
   registerUserCommands(program, ctx);
   registerUserTweetsCommand(program, ctx);
+  registerProfileCommand(program, ctx);
   registerNewsCommand(program, ctx);
   registerCheckCommand(program, ctx);
 

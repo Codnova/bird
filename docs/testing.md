@@ -1,11 +1,13 @@
 # Testing
 
 ## Unit tests (default)
-- `pnpm test`
+- `pnpm test` (all default tests are offline; capture-page command cases use mocked responses and compare actual CLI output with shared golden fixtures).
+- Regenerate the synthetic capture fixtures only when a contract change is intentional: `BIRD_UPDATE_CAPTURE_FIXTURES=1 pnpm exec vitest run tests/commands.capture-page.test.ts`.
+- For archive deployment, use the offline suite and an isolated build. Do not enable live tests during archive smoke verification.
 
 ## Live tests (hits Twitter/X)
 
-Runs the CLI against real Twitter/X GraphQL endpoints to verify read-only commands still work.
+Runs the CLI against real Twitter/X GraphQL endpoints and may send real account mutations when optional environment values are set. Keep mutation options unset for read-only checks.
 
 Requirements:
 - Auth cookies in env:
@@ -24,7 +26,8 @@ Run:
 Notes:
 - Live tests are skipped unless `BIRD_LIVE=1` (set by `pnpm test:live`).
 - Search query is configurable via `BIRD_LIVE_SEARCH_QUERY`.
-- Follow/unfollow handle is configurable via `BIRD_LIVE_FOLLOW_HANDLE` (opt-in).
+- **Mutation opt-in:** `BIRD_LIVE_FOLLOW_HANDLE` follows then unfollows the named handle in `test:live`; it can leave a previously followed account unfollowed.
+- **Mutation opt-in:** `BIRD_LIVE_ENGAGEMENT_TWEET_ID` is used by both live suites. The test attempts to remove existing bookmark, like and retweet state before performing and undoing these actions. Do not point it at a tweet whose existing state you want to preserve.
 - Command timeout is configurable via `BIRD_LIVE_TIMEOUT_MS` (ms).
 - Cookie extraction timeout is configurable via `BIRD_LIVE_COOKIE_TIMEOUT_MS` (ms).
 - Spawned CLI `NODE_ENV` defaults to `production` (override with `BIRD_LIVE_NODE_ENV`).

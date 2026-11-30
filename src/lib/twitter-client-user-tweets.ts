@@ -1,3 +1,10 @@
+import {
+  type CaptureOptions,
+  captureTimelinePage,
+  classifyReadError,
+  isQueryCompatibilityError,
+  readErrorCode,
+} from './capture-page.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import { buildUserTweetsFeatures } from './twitter-client-features.js';
@@ -5,7 +12,7 @@ import type { GraphqlTweetResult, SearchResult, TweetData } from './twitter-clie
 import { extractCursorFromInstructions, parseTweetsFromInstructions } from './twitter-client-utils.js';
 
 /** Options for user tweets fetch methods */
-export interface UserTweetsFetchOptions {
+export interface UserTweetsFetchOptions extends CaptureOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
 }
@@ -110,9 +117,23 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
               continue;
             }
 
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
+            }
+
             if (!response.ok) {
               const text = await response.text();
-              return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+              return {
+                success: false as const,
+                error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                had404: false,
+              };
             }
 
             const data = (await response.json()) as {
@@ -171,6 +192,32 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
               errors?: Array<{ message: string }>;
             };
 
+            if (options.capturePage) {
+              if (data.errors?.length) {
+                const error = data.errors.map((e) => e.message).join(', ');
+                const errorCode = readErrorCode(data.errors);
+                return {
+                  success: false as const,
+                  error,
+                  errorCode,
+                  had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
+                };
+              } else {
+                const captureResult = captureTimelinePage(
+                  data.data?.user?.result?.timeline?.timeline?.instructions,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw },
+                );
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
+            }
+
             if (data.errors && data.errors.length > 0) {
               // Check for common errors
               const errorMsg = data.errors.map((e) => e.message).join(', ');
@@ -190,6 +237,9 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
             return { success: true as const, tweets: pageTweets, cursor: pageCursorValue, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -207,10 +257,26 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        if (!page.success) {
+          return {
+            success: false,
+            pageOutcome: 'invalid',
+            error: page.error,
+            errorCode: ('errorCode' in page ? page.errorCode : undefined) ?? classifyReadError(page.error),
+          };
+        }
+        if ('captureResult' in page && page.captureResult) {
+          return page.captureResult;
+        }
+        return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+      }
 
       while (tweets.length < limit) {
         // Add delay between pages (but not before the first page)

@@ -1,3 +1,10 @@
+import {
+  type CaptureOptions,
+  captureTimelinePage,
+  classifyReadError,
+  isQueryCompatibilityError,
+  readErrorCode,
+} from './capture-page.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import { buildSearchFeatures } from './twitter-client-features.js';
@@ -7,7 +14,7 @@ import { extractCursorFromInstructions, parseTweetsFromInstructions } from './tw
 const RAW_QUERY_MISSING_REGEX = /must be defined/i;
 
 /** Options for search methods */
-export interface SearchFetchOptions {
+export interface SearchFetchOptions extends CaptureOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
 }
@@ -115,6 +122,16 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               continue;
             }
 
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
+            }
+
             if (!response.ok) {
               const text = await response.text();
               const shouldRefreshQueryIds =
@@ -122,7 +139,7 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               return {
                 success: false as const,
                 error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-                had404: had404 || shouldRefreshQueryIds,
+                had404: shouldRefreshQueryIds,
               };
             }
 
@@ -169,6 +186,32 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               errors?: Array<{ message: string; extensions?: { code?: string } }>;
             };
 
+            if (options.capturePage) {
+              if (data.errors?.length) {
+                const error = data.errors.map((e) => e.message).join(', ');
+                const errorCode = readErrorCode(data.errors);
+                return {
+                  success: false as const,
+                  error,
+                  errorCode,
+                  had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
+                };
+              } else {
+                const captureResult = captureTimelinePage(
+                  data.data?.search_by_raw_query?.search_timeline?.timeline?.instructions,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw },
+                );
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
+            }
+
             if (data.errors && data.errors.length > 0) {
               const shouldRefreshQueryIds = data.errors.some(
                 (error) => error?.extensions?.code === 'GRAPHQL_VALIDATION_FAILED',
@@ -176,7 +219,7 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               return {
                 success: false as const,
                 error: data.errors.map((e) => e.message).join(', '),
-                had404: had404 || shouldRefreshQueryIds,
+                had404: shouldRefreshQueryIds,
               };
             }
 
@@ -187,6 +230,9 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
             return { success: true as const, tweets: pageTweets, cursor: nextCursor, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -204,10 +250,26 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        if (!page.success) {
+          return {
+            success: false,
+            pageOutcome: 'invalid',
+            error: page.error,
+            errorCode: ('errorCode' in page ? page.errorCode : undefined) ?? classifyReadError(page.error),
+          };
+        }
+        if ('captureResult' in page && page.captureResult) {
+          return page.captureResult;
+        }
+        return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {

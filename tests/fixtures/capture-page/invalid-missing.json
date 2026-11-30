@@ -1,0 +1,14 @@
+{
+  "tweets": [],
+  "nextCursor": null,
+  "pageOutcome": "invalid",
+  "pageDiagnostic": {
+    "reason": "missing_instructions",
+    "instructionCount": 0,
+    "entryCount": 0,
+    "unknownEntryCount": 0,
+    "bottomCursorCount": 0
+  },
+  "error": "Missing or empty timeline instructions",
+  "errorCode": "upstream"
+}

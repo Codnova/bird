@@ -1,13 +1,12 @@
+import { classifyReadError, readErrorCode } from './capture-page.js';
+import { normalizeHandle } from './normalize-handle.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
-import {
-  SETTINGS_NAME_REGEX,
-  SETTINGS_SCREEN_NAME_REGEX,
-  SETTINGS_USER_ID_REGEX,
-  TWITTER_API_BASE,
-} from './twitter-client-constants.js';
+import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import { buildFollowingFeatures } from './twitter-client-features.js';
 import type { CurrentUserResult, FollowingResult, TwitterUser } from './twitter-client-types.js';
 import { extractCursorFromInstructions, parseUsersFromInstructions } from './twitter-client-utils.js';
+
+const USER_ID_REGEX = /^\d+$/;
 
 type RestUser = {
   id_str?: string;
@@ -172,126 +171,86 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
      * Fetch the account associated with the current cookies
      */
     async getCurrentUser(): Promise<CurrentUserResult> {
+      // The authenticated account-switcher endpoint is explicit about which sessions are valid.
+      // With only the session's auth_token and ct0, a single valid account identifies its owner.
+      // Never guess from a public profile or free-form HTML, or choose among multiple valid accounts.
+      const multiUrl = 'https://x.com/i/api/1.1/account/multi/list.json';
       const candidateUrls = [
+        multiUrl,
         'https://x.com/i/api/account/settings.json',
         'https://api.twitter.com/1.1/account/settings.json',
         'https://x.com/i/api/account/verify_credentials.json?skip_status=true&include_entities=false',
         'https://api.twitter.com/1.1/account/verify_credentials.json?skip_status=true&include_entities=false',
       ];
-
       let lastError: string | undefined;
+
+      const acceptedUser = (id: unknown, handle: unknown, name: unknown): CurrentUserResult | undefined => {
+        const username = typeof handle === 'string' ? normalizeHandle(handle) : null;
+        if (typeof id !== 'string' || !USER_ID_REGEX.test(id) || !username) {
+          return undefined;
+        }
+        this.clientUserId = id;
+        return { success: true, user: { id, username, name: typeof name === 'string' && name ? name : username } };
+      };
 
       for (const url of candidateUrls) {
         try {
-          const response = await this.fetchWithTimeout(url, {
-            method: 'GET',
-            headers: this.getHeaders(),
-          });
-
+          const response = await this.fetchWithTimeout(url, { method: 'GET', headers: this.getHeaders() });
+          if ([401, 403, 429].includes(response.status)) {
+            const error = `HTTP ${response.status}`;
+            return { success: false, error, errorCode: classifyReadError(error, response.status) };
+          }
           if (!response.ok) {
-            const text = await response.text();
-            lastError = `HTTP ${response.status}: ${text.slice(0, 200)}`;
+            lastError = `HTTP ${response.status}`;
             continue;
           }
 
-          // biome-ignore lint/suspicious/noExplicitAny: Twitter API response is dynamic here
-          let data: any;
-          try {
-            data = await response.json();
-          } catch (error) {
-            lastError = error instanceof Error ? error.message : String(error);
-            continue;
+          const data = (await response.json()) as {
+            users?: Array<{ user_id?: string; screen_name?: string; name?: string; is_auth_valid?: boolean }>;
+            user_id?: string;
+            user_id_str?: string;
+            id_str?: string;
+            screen_name?: string;
+            name?: string;
+            user?: { id_str?: string; id?: string; screen_name?: string; name?: string };
+            errors?: Array<{ message?: string; code?: number }>;
+          };
+          if (data.errors?.length) {
+            const errorCode = readErrorCode(data.errors);
+            return { success: false, error: 'Could not determine current user', errorCode };
+          }
+          if (url === multiUrl) {
+            if (!Array.isArray(data.users)) {
+              // A changed response contract is not an authenticated identity.
+              lastError = 'Could not determine current user from response';
+              continue;
+            }
+            const validAccounts = data.users.filter((u) => u?.is_auth_valid === true);
+            if (data.users.length !== 1 || validAccounts.length !== 1) {
+              return { success: false, error: 'Authenticated account is missing or ambiguous', errorCode: 'auth' };
+            }
+            const user = validAccounts[0];
+            const result = acceptedUser(user.user_id, user.screen_name, user.name);
+            if (result) {
+              return result;
+            }
+            return { success: false, error: 'Could not determine current user from response', errorCode: 'auth' };
           }
 
-          const username =
-            typeof data?.screen_name === 'string'
-              ? data.screen_name
-              : typeof data?.user?.screen_name === 'string'
-                ? data.user.screen_name
-                : null;
-
-          const name =
-            typeof data?.name === 'string'
-              ? data.name
-              : typeof data?.user?.name === 'string'
-                ? data.user.name
-                : (username ?? '');
-
-          const userId =
-            typeof data?.user_id === 'string'
-              ? data.user_id
-              : typeof data?.user_id_str === 'string'
-                ? data.user_id_str
-                : typeof data?.user?.id_str === 'string'
-                  ? data.user.id_str
-                  : typeof data?.user?.id === 'string'
-                    ? data.user.id
-                    : null;
-
-          if (username && userId) {
-            this.clientUserId = userId;
-            return {
-              success: true,
-              user: {
-                id: userId,
-                username,
-                name: name || username,
-              },
-            };
+          const result = acceptedUser(
+            data.user_id ?? data.user_id_str ?? data.id_str ?? data.user?.id_str ?? data.user?.id,
+            data.screen_name ?? data.user?.screen_name,
+            data.name ?? data.user?.name,
+          );
+          if (result) {
+            return result;
           }
-
           lastError = 'Could not determine current user from response';
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
+        } catch {
+          lastError = 'Could not determine current user from response';
         }
       }
-
-      // Fallback: scrape the authenticated settings page (HTML) for screen_name/user_id
-      const profilePages = ['https://x.com/settings/account', 'https://twitter.com/settings/account'];
-      for (const page of profilePages) {
-        try {
-          const response = await this.fetchWithTimeout(page, {
-            headers: {
-              cookie: this.cookieHeader,
-              'user-agent': this.userAgent,
-            },
-          });
-
-          if (!response.ok) {
-            lastError = `HTTP ${response.status} (settings page)`;
-            continue;
-          }
-
-          const html = await response.text();
-          const usernameMatch = SETTINGS_SCREEN_NAME_REGEX.exec(html);
-          const idMatch = SETTINGS_USER_ID_REGEX.exec(html);
-          const nameMatch = SETTINGS_NAME_REGEX.exec(html);
-
-          const username = usernameMatch?.[1];
-          const userId = idMatch?.[1];
-          const name = nameMatch?.[1]?.replace(/\\"/g, '"');
-
-          if (username && userId) {
-            return {
-              success: true,
-              user: {
-                id: userId,
-                username,
-                name: name || username,
-              },
-            };
-          }
-
-          lastError = 'Could not parse settings page for user info';
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false,
-        error: lastError ?? 'Unknown error fetching current user',
-      };
+      return { success: false, error: lastError ?? 'Unknown error fetching current user', errorCode: 'upstream' };
     }
 
     /**

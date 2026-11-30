@@ -1,4 +1,5 @@
 import type { Command } from 'commander';
+import { printCaptureFailure, printCaptureResult } from '../cli/capture-page.js';
 import { parsePaginationFlags } from '../cli/pagination.js';
 import type { CliContext } from '../cli/shared.js';
 import { extractBookmarkFolderId } from '../lib/extract-bookmark-folder-id.js';
@@ -23,11 +24,13 @@ export function registerBookmarksCommand(program: Command, ctx: CliContext): voi
     .option('--include-parent', 'Include direct parent tweet for non-root bookmarks')
     .option('--thread-meta', 'Add metadata fields (isThread, threadPosition, etc.)')
     .option('--sort-chronological', 'Sort output globally oldest -> newest')
+    .option('--capture-page', 'Fetch exactly one whole upstream page with explicit JSON outcome')
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
     .action(
       async (cmdOpts: {
         count?: string;
+        capturePage?: boolean;
         json?: boolean;
         jsonFull?: boolean;
         folderId?: string;
@@ -45,8 +48,13 @@ export function registerBookmarksCommand(program: Command, ctx: CliContext): voi
       }) => {
         const opts = program.opts();
         const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
+        const capturePage = Boolean(cmdOpts.capturePage);
         const count = Number.parseInt(cmdOpts.count || '20', 10);
 
+        if (capturePage && (!Number.isInteger(count) || count <= 0)) {
+          printCaptureFailure('Invalid --count. Expected a positive integer.');
+          return;
+        }
         const pagination = parsePaginationFlags(cmdOpts);
         if (!pagination.ok) {
           console.error(`${ctx.p('err')}${pagination.error}`);
@@ -61,11 +69,15 @@ export function registerBookmarksCommand(program: Command, ctx: CliContext): voi
         }
 
         if (!cookies.authToken || !cookies.ct0) {
+          if (capturePage) {
+            printCaptureFailure('Missing required credentials', 'auth');
+            return;
+          }
           console.error(`${ctx.p('err')}Missing required credentials`);
           process.exit(1);
         }
 
-        const usePagination = pagination.usePagination;
+        const usePagination = capturePage || pagination.usePagination;
         if (maxPages !== undefined && !usePagination) {
           console.error(`${ctx.p('err')}--max-pages requires --all or --cursor.`);
           process.exit(1);
@@ -84,14 +96,26 @@ export function registerBookmarksCommand(program: Command, ctx: CliContext): voi
         const includeRaw = cmdOpts.jsonFull ?? false;
         const timelineOptions = { includeRaw };
         const paginationOptions = { includeRaw, maxPages, cursor: pagination.cursor };
-        const result = folderId
-          ? usePagination
-            ? await client.getAllBookmarkFolderTimeline(folderId, paginationOptions)
-            : await client.getBookmarkFolderTimeline(folderId, count, timelineOptions)
-          : usePagination
-            ? await client.getAllBookmarks(paginationOptions)
-            : await client.getBookmarks(count, timelineOptions);
+        const result = capturePage
+          ? folderId
+            ? await client.getBookmarkFolderTimeline(folderId, count, {
+                includeRaw,
+                cursor: pagination.cursor,
+                capturePage,
+              })
+            : await client.getBookmarks(count, { includeRaw, cursor: pagination.cursor, capturePage })
+          : folderId
+            ? usePagination
+              ? await client.getAllBookmarkFolderTimeline(folderId, paginationOptions)
+              : await client.getBookmarkFolderTimeline(folderId, count, timelineOptions)
+            : usePagination
+              ? await client.getAllBookmarks(paginationOptions)
+              : await client.getBookmarks(count, timelineOptions);
 
+        if (capturePage) {
+          printCaptureResult(result);
+          return;
+        }
         if (!result.success) {
           console.error(`${ctx.p('err')}Failed to fetch bookmarks: ${result.error}`);
           process.exit(1);

@@ -125,6 +125,32 @@ describe('TwitterClient getUserIdByUsername', () => {
     expect(result.error).toContain('not found or unavailable');
   });
 
+  it.each([
+    [429, 'rate_limit'],
+    [401, 'auth'],
+    [403, 'access_denied'],
+  ])('does not retry on HTTP %i, even following a compatibility failure', async (status, errorCode) => {
+    mockFetch
+      .mockResolvedValueOnce(new Response('Not found', { status: 404 }))
+      .mockResolvedValueOnce(new Response('secret', { status: Number(status) }));
+    const client = new TwitterClient({ cookies: validCookies });
+    const result = await client.getUserIdByUsername('fixture');
+    expect(result).toMatchObject({ success: false, errorCode, error: `HTTP ${status}` });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [88, 'rate_limit'],
+    [32, 'auth'],
+    [220, 'access_denied'],
+  ])('preserves GraphQL error code %i without retrying', async (code, errorCode) => {
+    mockFetch.mockResolvedValueOnce(Response.json({ errors: [{ code, message: 'opaque failure' }] }));
+    const client = new TwitterClient({ cookies: validCookies });
+    const result = await client.getUserIdByUsername('fixture');
+    expect(result).toMatchObject({ success: false, errorCode });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('retries with fallback query IDs on 404', async () => {
     mockFetch
       .mockResolvedValueOnce({
