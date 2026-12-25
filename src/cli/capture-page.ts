@@ -1,6 +1,26 @@
 import { classifyReadError } from '../lib/capture-page.js';
 import type { ErrorCode, SearchResult } from '../lib/twitter-client-types.js';
 
+interface CaptureTransport {
+  upstreamRequests: number;
+  upstreamStatus?: number;
+  upstreamRetryAt?: string;
+}
+
+export function captureMetrics(transport: CaptureTransport | number = 0, category?: string) {
+  if (process.env.BIRD_CAPTURE_METRICS !== '1') {
+    return {};
+  }
+  const measured = typeof transport === 'number' ? { upstreamRequests: transport } : transport;
+  return {
+    upstreamRequests: measured.upstreamRequests,
+    upstreamMeasurementComplete: true,
+    ...(measured.upstreamStatus === undefined ? {} : { upstreamStatus: measured.upstreamStatus }),
+    ...(measured.upstreamRetryAt === undefined ? {} : { upstreamRetryAt: measured.upstreamRetryAt }),
+    ...(category ? { responseCategory: category } : {}),
+  };
+}
+
 const HTTP_STATUS = /\bHTTP (\d{3})\b/;
 const CURSOR_ERROR =
   /\b(?:invalid|expired|rejected)\s+(?:(?:the|a|this|pagination|timeline|bottom|search)\s+)*cursor\b|\bcursor\s+(?:(?:value|parameter|token|is|was|has|been)\s+)*(?:invalid|expired|rejected)\b/i;
@@ -28,9 +48,11 @@ export function safeCaptureError(
   const status = HTTP_STATUS.exec(error)?.[1];
   const message = {
     rate_limit: 'Rate limit reached',
+    verification_required: 'Account verification required',
     auth: 'Authentication failed',
     access_denied: 'Access denied',
     unavailable: 'User unavailable',
+    identity_conflict: 'Conflicting post identity',
     upstream: CURSOR_ERROR.test(error)
       ? 'Upstream rejected cursor or returned an invalid cursor'
       : QUERY_UNSPECIFIED.test(error)
@@ -41,14 +63,24 @@ export function safeCaptureError(
 }
 
 /** Stable machine-readable output, independent of the ordinary display-oriented JSON. */
-export function printCaptureResult(result: SearchResult): void {
+export function printCaptureResult(result: SearchResult, transport?: CaptureTransport | number): void {
   console.log(
     JSON.stringify(
       {
         tweets: result.tweets ?? [],
+        ...(result.pinnedPostIds?.length ? { pinnedPostIds: result.pinnedPostIds } : {}),
+        ...captureMetrics(
+          transport,
+          result.pageDiagnostic?.reason ??
+            result.errorCode ??
+            (result.terminalEvidence === 'inferred' ? 'inferred' : result.pageOutcome),
+        ),
         nextCursor: result.nextCursor ?? null,
         pageOutcome: result.pageOutcome ?? 'invalid',
+        ...(result.terminalEvidence ? { terminalEvidence: result.terminalEvidence } : {}),
         ...(result.owner ? { owner: result.owner } : {}),
+        ...(result.membershipEntries ? { membershipEntries: result.membershipEntries } : {}),
+        ...(result.contextTweets?.length ? { contextTweets: result.contextTweets } : {}),
         ...(result.unavailablePostIds?.length ? { unavailablePostIds: result.unavailablePostIds } : {}),
         ...(result.pageDiagnostic ? { pageDiagnostic: result.pageDiagnostic } : {}),
         ...(result.success ? {} : safeCaptureError(result.error, result.errorCode)),
@@ -62,6 +94,6 @@ export function printCaptureResult(result: SearchResult): void {
   }
 }
 
-export function printCaptureFailure(error: string, errorCode?: ErrorCode): void {
-  printCaptureResult({ success: false, error, errorCode, pageOutcome: 'invalid' });
+export function printCaptureFailure(error: string, errorCode?: ErrorCode, transport?: CaptureTransport | number): void {
+  printCaptureResult({ success: false, error, errorCode, pageOutcome: 'invalid' }, transport);
 }

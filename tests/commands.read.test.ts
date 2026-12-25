@@ -1,9 +1,45 @@
 import { Command } from 'commander';
 import { describe, expect, it, vi } from 'vitest';
-import type { CliContext } from '../src/cli/shared.js';
+import { type CliContext, createCliContext } from '../src/cli/shared.js';
 import { registerReadCommands } from '../src/commands/read.js';
 import { TwitterClient } from '../src/lib/twitter-client.js';
 import type { TweetData } from '../src/lib/twitter-client-types.js';
+import { validCookies } from './twitter-client-fixtures.js';
+
+describe.each(['thread', 'replies'])('%s paginated JSON', (command) => {
+  it('reports a stalled traversal and allows partial posts to drain before exit', async () => {
+    const program = new Command();
+    const ctx = createCliContext([]);
+    ctx.resolveCredentialsFromOptions = async () => ({ cookies: validCookies, warnings: [] });
+    registerReadCommands(program, ctx);
+    const tweets = [{ id: '123', text: 'partial', author: { username: 'fixture', name: 'Fixture' } }];
+    const method = command === 'thread' ? 'getThreadPaged' : 'getRepliesPaged';
+    const fetchPage = vi.spyOn(TwitterClient.prototype, method).mockResolvedValue({
+      success: false,
+      pageOutcome: 'stalled',
+      tweets,
+      error: 'Pagination stalled: repeated cursor',
+    });
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const exitCode = process.exitCode;
+    try {
+      await program.parseAsync(['node', 'bird', command, '123', '--all', '--json-full']);
+      expect(process.exitCode).toBe(1);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining('repeated cursor'));
+      expect(JSON.parse(stdout.mock.calls[0][0] as string)).toEqual({
+        tweets,
+        pageOutcome: 'stalled',
+        nextCursor: null,
+      });
+    } finally {
+      process.exitCode = exitCode;
+      fetchPage.mockRestore();
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
+  });
+});
 
 describe('replies command', () => {
   const createMockContext = () =>

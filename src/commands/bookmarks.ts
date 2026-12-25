@@ -113,7 +113,7 @@ export function registerBookmarksCommand(program: Command, ctx: CliContext): voi
               : await client.getBookmarks(count, timelineOptions);
 
         if (capturePage) {
-          printCaptureResult(result);
+          printCaptureResult(result, client);
           return;
         }
         if (!result.success) {

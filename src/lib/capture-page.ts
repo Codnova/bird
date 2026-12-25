@@ -1,4 +1,11 @@
-import type { ErrorCode, GraphqlTweetResult, PageDiagnostic, SearchResult, TweetData } from './twitter-client-types.js';
+import type {
+  ErrorCode,
+  GraphqlTweetResult,
+  MembershipEntry,
+  PageDiagnostic,
+  SearchResult,
+  TweetData,
+} from './twitter-client-types.js';
 import { mapTweetResult, type ParseTweetsOptions, unwrapTweetResult } from './twitter-client-utils.js';
 
 export interface CaptureOptions {
@@ -7,10 +14,22 @@ export interface CaptureOptions {
   cursor?: string;
 }
 
+export interface ReadError {
+  message?: string;
+  code?: number;
+  extensions?: { code?: string };
+  path?: unknown[];
+}
+
 const RATE_LIMIT_ERROR = /\bHTTP 429\b|rate.limit|too many requests/i;
 
+// Match explicit login challenges. A target account being unavailable or a
+// generic query failure is not evidence that the reader needs verification.
+const VERIFICATION_ERROR =
+  /\b(?:your account (?:has been |is )(?:temporarily )?locked|your account requires verification|(?:please |must |need to )verify your (?:account|identity)|account verification (?:is )?required|challenge required)\b/i;
+
 const AUTH_ERROR =
-  /\bHTTP 401\b|missing required credentials|not authenticated|invalid or expired token|could not authenticate/i;
+  /\bHTTP 401\b|missing required credentials|not authenticated|invalid or expired token|could not authenticate|authentication required|login required|\bunauthorized\b/i;
 
 const DENIED_ERROR = /\bHTTP 403\b|access denied|not authorized|forbidden/i;
 
@@ -18,6 +37,9 @@ const UNAVAILABLE_ERROR =
   /user (?:@\S+ )?(?:not found|has been suspended|unavailable)|account (?:not found|suspended)/i;
 
 export function classifyReadError(error: string, status?: number): ErrorCode {
+  if (VERIFICATION_ERROR.test(error)) {
+    return 'verification_required';
+  }
   if (status === 429) {
     return 'rate_limit';
   }
@@ -44,19 +66,21 @@ export function classifyReadError(error: string, status?: number): ErrorCode {
 
 const QUERY_COMPATIBILITY_ERROR =
   /query:\s*unspecified|graphql.validation|(?:variable|rawQuery).{0,80}must be defined/i;
-export function isQueryCompatibilityError(
-  errors: Array<{ message?: string; extensions?: { code?: string } }>,
-): boolean {
+export function isQueryCompatibilityError(errors: ReadError[]): boolean {
   return errors.some(
     (error) =>
-      error.extensions?.code === 'GRAPHQL_VALIDATION_FAILED' || QUERY_COMPATIBILITY_ERROR.test(error.message ?? ''),
+      error?.extensions?.code === 'GRAPHQL_VALIDATION_FAILED' || QUERY_COMPATIBILITY_ERROR.test(error?.message ?? ''),
   );
 }
 
-export function readErrorCode(
-  errors: Array<{ message?: string; code?: number; extensions?: { code?: string } }>,
-): ErrorCode {
-  const codes = errors.map((error) => error.code ?? error.extensions?.code);
+export function readErrorCode(errors: ReadError[]): ErrorCode {
+  if (errors.some((error) => VERIFICATION_ERROR.test(error?.message ?? ''))) {
+    return 'verification_required';
+  }
+  const codes = errors.map((error) => error?.code ?? error?.extensions?.code);
+  if (codes.some((code) => code === 'ACCOUNT_VERIFICATION_REQUIRED' || code === 'CHALLENGE_REQUIRED')) {
+    return 'verification_required';
+  }
   if (codes.some((code) => code === 88 || code === 'RATE_LIMITED')) {
     return 'rate_limit';
   }
@@ -69,13 +93,208 @@ export function readErrorCode(
   if (codes.some((code) => code === 50 || code === 63)) {
     return 'unavailable';
   }
-  return classifyReadError(errors.map((error) => error.message).join(', '));
+  return classifyReadError(errors.map((error) => error?.message).join(', '));
+}
+
+const ERROR_BODY_BYTES = 8 * 1024;
+const CURSOR_REJECTED =
+  /\b(?:invalid|expired|rejected)\s+(?:(?:the|a|this|pagination|timeline|bottom|search)\s+)*cursor\b|\bcursor\s+(?:(?:value|parameter|token|is|was|has|been)\s+)*(?:invalid|expired|rejected)\b/i;
+
+/** Bound reads of provider failures. Keep the body only in memory for classification. */
+export async function readHttpFailure(response: Response) {
+  const reader = response.body?.getReader();
+  const decoder = new TextDecoder();
+  let remaining = ERROR_BODY_BYTES;
+  let body = '';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), 1000);
+    });
+    while (reader && remaining > 0) {
+      const next = await Promise.race([reader.read(), deadline]);
+      if (!next || next.done) {
+        break;
+      }
+      const chunk = next.value.subarray(0, remaining);
+      body += decoder.decode(chunk, { stream: true });
+      remaining -= chunk.byteLength;
+    }
+    body += decoder.decode();
+  } catch {
+    // The response status still classifies a failed or broken body read.
+  } finally {
+    clearTimeout(timer);
+    void reader?.cancel().catch(() => {});
+  }
+  const status = response.status;
+  let errors: ReadError[] = [];
+  try {
+    const parsed = JSON.parse(body) as { errors?: ReadError[] } | null;
+    if (Array.isArray(parsed?.errors)) {
+      errors = parsed.errors;
+    }
+  } catch {
+    // Some provider failures are plain text, HTML or truncated at the read bound.
+  }
+  const category = classifyReadError(body, status);
+  const graphQLError = errors.length ? readErrorCode(errors) : undefined;
+  const errorCode =
+    graphQLError && (category === 'upstream' || graphQLError === 'verification_required') ? graphQLError : category;
+  const compatibilityFailure =
+    errorCode === 'upstream' &&
+    (isQueryCompatibilityError(errors) ||
+      errors.some(
+        (error) => error?.path?.includes('rawQuery') && error.message?.toLowerCase().includes('must be defined'),
+      ));
+  let error = `HTTP ${status}`;
+  if (errorCode === 'upstream') {
+    if (body.includes('Variable "$count"')) {
+      error += ': Variable "$count" rejected';
+    } else if (body.includes('Variable "$cursor"') || CURSOR_REJECTED.test(body)) {
+      error += ': Upstream rejected cursor';
+    } else if (compatibilityFailure) {
+      error += ': Query: Unspecified';
+    }
+  }
+  return {
+    success: false as const,
+    error,
+    errorCode,
+    had404: status === 404 && errorCode === 'upstream',
+    compatibilityFailure,
+  };
+}
+
+/** Optional annotation errors cannot attest coverage, but leave independent post data intact. */
+export function onlyOptionalReadErrors(errors: ReadError[]): boolean {
+  if (!errors.length || readErrorCode(errors) !== 'upstream' || isQueryCompatibilityError(errors)) {
+    return false;
+  }
+  return errors.every((error) => {
+    const path = error?.path;
+    if (!error || error.code !== undefined || error.extensions?.code !== undefined || !Array.isArray(path)) {
+      return false;
+    }
+    return (
+      (path.includes('result') && ['is_translatable', 'birdwatch_pivot'].includes(String(path.at(-1)))) ||
+      (path.length === 2 &&
+        path[0] === 'metadata' &&
+        path[1] === 'optionalField' &&
+        error.message === 'Optional annotation unavailable')
+    );
+  });
+}
+
+export function requiredReadFailure(errors: ReadError[] | undefined) {
+  if (!errors?.length || onlyOptionalReadErrors(errors)) {
+    return undefined;
+  }
+  const errorCode = readErrorCode(errors);
+  return {
+    success: false as const,
+    error: errors.map((error) => error?.message).join(', '),
+    errorCode,
+    had404: errorCode === 'upstream' && isQueryCompatibilityError(errors),
+  };
 }
 
 const TWEET_ENTRY_ID = /^tweet-([1-9]\d{0,19})$/;
+const FOLLOW_SUGGESTIONS_ID = /^who-to-follow-\d+$/;
+const STABLE_ID = /^[1-9]\d{0,29}$/;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function linkedTweetResults(tweet: Record<string, unknown> | undefined) {
+  return [
+    tweet?.quoted_status_result,
+    record(tweet?.legacy)?.retweeted_status_result,
+    tweet?.retweeted_status_result,
+  ].map((link) => record(record(link)?.result));
+}
+
+function suspectPostIds(value: unknown, depth = 0): string[] {
+  const wrapper = record(value);
+  const tweet = record(wrapper?.tweet) ?? wrapper;
+  const ids = [wrapper?.rest_id, tweet?.rest_id, record(tweet?.legacy)?.id_str].filter(
+    (id): id is string => typeof id === 'string' && STABLE_ID.test(id),
+  );
+  if (depth < 8) {
+    for (const linked of linkedTweetResults(tweet)) {
+      if (linked) {
+        ids.push(...suspectPostIds(linked, depth + 1));
+      }
+    }
+  }
+  return ids;
+}
+
+/** Capture compares numeric identities before mapping or discarding duplicate records. */
+export function tweetIdentity(value: unknown, depth = 0): Array<{ id: string; author: string }> | undefined {
+  const wrapper = record(value);
+  const tweet = record(wrapper?.tweet) ?? wrapper;
+  const id = tweet?.rest_id;
+  const legacy = record(tweet?.legacy);
+  const user = record(record(record(tweet?.core)?.user_results)?.result);
+  const author = user?.rest_id;
+  if (typeof id !== 'string' || !STABLE_ID.test(id) || typeof author !== 'string' || !STABLE_ID.test(author)) {
+    return undefined;
+  }
+  if (
+    [wrapper?.rest_id, legacy?.id_str].some((value) => value !== undefined && value !== id) ||
+    [legacy?.user_id_str, record(user?.legacy)?.id_str].some((value) => value !== undefined && value !== author)
+  ) {
+    return undefined;
+  }
+  const identities = [{ id, author }];
+  if (depth >= 8) {
+    return identities;
+  }
+  for (const result of linkedTweetResults(tweet)) {
+    const nested = record(result?.tweet) ?? result;
+    // Withheld context can carry an ID without any readable post body or author.
+    if (nested?.core === undefined && nested?.legacy === undefined) {
+      continue;
+    }
+    const found = tweetIdentity(result, depth + 1);
+    if (!found) {
+      return undefined;
+    }
+    identities.push(...found);
+  }
+  return identities;
+}
+
+// UserTweets can insert a "Who to follow" module between posts. Recognize
+// only the user-only form. Mixed or unknown modules still need normal parsing.
+function isFollowSuggestions(entryId: unknown, content: Record<string, unknown>): boolean {
+  return (
+    typeof entryId === 'string' &&
+    FOLLOW_SUGGESTIONS_ID.test(entryId) &&
+    content.entryType === 'TimelineTimelineModule' &&
+    content.__typename === 'TimelineTimelineModule' &&
+    content.cursorType === undefined &&
+    content.value === undefined &&
+    Array.isArray(content.items) &&
+    content.items.length > 0 &&
+    content.items.every((child) => {
+      const row = record(child);
+      const item = record(record(row?.item)?.itemContent);
+      return (
+        typeof row?.entryId === 'string' &&
+        row.entryId.startsWith(`${entryId}-user-`) &&
+        row.itemContent === undefined &&
+        row.content === undefined &&
+        item?.itemType === 'TimelineUser' &&
+        item.__typename === 'TimelineUser' &&
+        item.tweet_results === undefined &&
+        item.cursorType === undefined &&
+        record(record(item.user_results)?.result)?.__typename === 'User'
+      );
+    })
+  );
 }
 
 /** Strict capture parsing deliberately fails closed on an unrecognized timeline envelope or instruction. */
@@ -83,8 +302,8 @@ export function captureTimelinePage(
   instructions: unknown,
   requestCursor: string | undefined,
   options: ParseTweetsOptions,
-  /** Only owner-bound Likes consumers preserve opaque membership IDs. */
-  allowUnavailableLikes = false,
+  timeline?: 'likes' | 'bookmarks' | 'account',
+  optionalErrors = false,
 ): SearchResult {
   if (!Array.isArray(instructions) || instructions.length === 0) {
     return {
@@ -101,27 +320,60 @@ export function captureTimelinePage(
       },
     };
   }
-  const tweets = new Map<string, TweetData>();
+  const membership = timeline === 'likes' || timeline === 'bookmarks';
+  const allowUnavailableLikes = timeline === 'likes';
+  const candidates: Array<{
+    tweet: TweetData;
+    identities: NonNullable<ReturnType<typeof tweetIdentity>>;
+    role: 'direct' | 'context' | 'pin';
+  }> = [];
+  const authors = new Map<string, string>();
+  const conflicts = new Set<string>();
+  const suspect = new Set<string>();
+  const pins = new Set<string>();
+  const chronological = new Set<string>();
   const unavailable = new Set<string>();
   const bottoms = new Set<string>();
   let malformed = false;
   let entryCount = 0;
   let unknownEntryCount = 0;
-  let hasPageTweets = false;
+  let rejectedRecordCount = 0;
   let terminateBottom = false;
-  const visitTweetItem = (value: unknown, pageEvidence: boolean, expectedId?: string): boolean => {
+  const visitTweetItem = (value: unknown, role: 'direct' | 'context' | 'pin', expectedId?: string): boolean => {
     const item = record(value);
     const result = record(record(item?.tweet_results)?.result);
     if (!result) {
       return false;
     }
-    const tweet = mapTweetResult(unwrapTweetResult(result as GraphqlTweetResult), options);
-    if (!tweet || (expectedId !== undefined && tweet.id !== expectedId)) {
+    const identities = tweetIdentity(result);
+    if (!identities) {
+      for (const id of suspectPostIds(result)) {
+        suspect.add(id);
+      }
+      if (expectedId !== undefined) {
+        suspect.add(expectedId);
+      }
       return false;
     }
-    tweets.set(tweet.id, tweet);
-    unavailable.delete(tweet.id);
-    hasPageTweets ||= pageEvidence;
+    for (const { id, author } of identities) {
+      const previous = authors.get(id);
+      if (previous !== undefined && previous !== author) {
+        conflicts.add(id);
+      }
+      authors.set(id, author);
+    }
+    const tweet = mapTweetResult(unwrapTweetResult(result as GraphqlTweetResult), options);
+    if (expectedId !== undefined && identities[0]?.id !== expectedId) {
+      conflicts.add(expectedId);
+      if (identities[0]) {
+        conflicts.add(identities[0].id);
+      }
+      return false;
+    }
+    if (!tweet) {
+      return false;
+    }
+    candidates.push({ tweet, identities, role });
     return true;
   };
   const visitEntry = (entry: unknown, pageEvidence: boolean) => {
@@ -153,17 +405,31 @@ export function captureTimelinePage(
       return;
     }
     if (content.itemContent !== undefined) {
-      const entryId =
-        allowUnavailableLikes && typeof item?.entryId === 'string' ? TWEET_ENTRY_ID.exec(item.entryId)?.[1] : undefined;
-      if (allowUnavailableLikes && typeof item?.entryId === 'string' && item.entryId.startsWith('tweet-') && !entryId) {
+      const entryKey = typeof item?.entryId === 'string' ? item.entryId : undefined;
+      const entryId = entryKey ? TWEET_ENTRY_ID.exec(entryKey)?.[1] : undefined;
+      const tweetItem = record(content.itemContent);
+      const directMembership = Boolean(
+        pageEvidence &&
+          entryId &&
+          (content.entryType === undefined || content.entryType === 'TimelineTimelineItem') &&
+          (content.__typename === undefined || content.__typename === 'TimelineTimelineItem') &&
+          (tweetItem?.itemType === undefined || tweetItem.itemType === 'TimelineTweet') &&
+          (tweetItem?.__typename === undefined || tweetItem.__typename === 'TimelineTweet') &&
+          content.item === undefined &&
+          content.items === undefined &&
+          content.cursorType === undefined &&
+          content.value === undefined,
+      );
+      if (membership && entryKey?.startsWith('tweet-') && (!entryId || (pageEvidence && !directMembership))) {
+        rejectedRecordCount++;
         invalidEntry();
         return;
       }
-      const tweetItem = record(content.itemContent);
       const results = record(tweetItem?.tweet_results);
       // X emits this exact empty result for a known, but unreadable, liked post. Restrict
       // acceptance to an explicit, direct TimelineTweet entry with an unambiguous ID.
       if (
+        allowUnavailableLikes &&
         pageEvidence &&
         entryId &&
         content.entryType === 'TimelineTimelineItem' &&
@@ -178,30 +444,34 @@ export function captureTimelinePage(
         results &&
         Object.keys(results).length === 0
       ) {
-        if (!tweets.has(entryId)) {
-          unavailable.add(entryId);
-        }
-        hasPageTweets ||= pageEvidence;
+        unavailable.add(entryId);
         return;
       }
-      if (!visitTweetItem(content.itemContent, pageEvidence, entryId)) {
+      const role = pageEvidence ? (membership && !directMembership ? 'context' : 'direct') : 'pin';
+      if (!visitTweetItem(content.itemContent, role, entryId)) {
+        rejectedRecordCount++;
         invalidEntry();
       }
       return;
     }
     const wrappedItem = record(content.item)?.itemContent;
     if (wrappedItem !== undefined) {
-      if (!visitTweetItem(wrappedItem, pageEvidence)) {
+      if (!visitTweetItem(wrappedItem, membership ? 'context' : pageEvidence ? 'direct' : 'pin')) {
+        rejectedRecordCount++;
         invalidEntry();
       }
       return;
     }
     if (Array.isArray(content.items) && content.items.length > 0) {
+      if (timeline === 'account' && isFollowSuggestions(item?.entryId, content)) {
+        return;
+      }
       for (const rawItem of content.items) {
         const moduleItem = record(rawItem);
         const value =
           record(moduleItem?.item)?.itemContent ?? moduleItem?.itemContent ?? record(moduleItem?.content)?.itemContent;
-        if (!visitTweetItem(value, pageEvidence)) {
+        if (!visitTweetItem(value, membership ? 'context' : pageEvidence ? 'direct' : 'pin')) {
+          rejectedRecordCount++;
           invalidEntry();
         }
       }
@@ -234,34 +504,84 @@ export function captureTimelinePage(
       malformed = true;
     }
   }
+  const tweets = new Map<string, TweetData>();
+  const contextTweets = new Map<string, TweetData>();
+  const membershipEntries: MembershipEntry[] = [];
+  for (const id of suspect) {
+    if (authors.has(id)) {
+      conflicts.add(id);
+    }
+  }
+  for (const { tweet, identities, role } of candidates) {
+    if (identities.some(({ id }) => conflicts.has(id))) {
+      rejectedRecordCount++;
+      continue;
+    }
+    if (membership && role !== 'direct') {
+      contextTweets.set(tweet.id, tweet);
+      continue;
+    }
+    tweets.set(tweet.id, tweet);
+    (role === 'pin' ? pins : chronological).add(tweet.id);
+    unavailable.delete(tweet.id);
+  }
+  for (const id of conflicts) {
+    unavailable.delete(id);
+  }
+  if (membership) {
+    for (const id of tweets.keys()) {
+      membershipEntries.push({ entryId: `tweet-${id}`, postId: id, role: 'direct' });
+      contextTweets.delete(id);
+    }
+    for (const id of unavailable) {
+      membershipEntries.push({ entryId: `tweet-${id}`, postId: id, role: 'unavailable' });
+    }
+  }
   const resultTweets = [...tweets.values()];
-  const opaqueMembership = unavailable.size > 0 ? { unavailablePostIds: [...unavailable] } : {};
+  const contextOnlyMembership = membership && membershipEntries.length === 0 && contextTweets.size > 0;
+  const pinnedPostIds = [...pins].filter((id) => !chronological.has(id));
+  const pageMetadata = {
+    ...(unavailable.size > 0 ? { unavailablePostIds: [...unavailable] } : {}),
+    ...(timeline === 'account' && pinnedPostIds.length > 0 ? { pinnedPostIds } : {}),
+    ...(membership ? { membershipEntries, contextTweets: [...contextTweets.values()] } : {}),
+  };
   const diagnostic = (reason: PageDiagnostic['reason']): PageDiagnostic => ({
     reason,
     instructionCount: Math.min(instructions.length, 10_000),
     entryCount: Math.min(entryCount, 10_000),
     unknownEntryCount: Math.min(unknownEntryCount, 10_000),
     bottomCursorCount: Math.min(bottoms.size, 10_000),
+    ...(rejectedRecordCount ? { rejectedRecordCount: Math.min(rejectedRecordCount, 10_000) } : {}),
   });
   if (
+    conflicts.size ||
     malformed ||
+    optionalErrors ||
+    contextOnlyMembership ||
     bottoms.size > 1 ||
     (terminateBottom && bottoms.size > 0) ||
-    (!terminateBottom && bottoms.size === 0 && !hasPageTweets)
+    // Missing pagination data cannot authorize removing previously observed memberships.
+    (!terminateBottom && bottoms.size === 0 && (membership || chronological.size === 0))
   ) {
     return {
       success: false,
       tweets: resultTweets,
-      ...opaqueMembership,
+      ...pageMetadata,
       pageOutcome: 'invalid',
       error: 'Unrecognized, incomplete or conflicting timeline instructions',
       errorCode: 'upstream',
       pageDiagnostic: diagnostic(
-        malformed
-          ? 'malformed_instructions'
-          : bottoms.size > 1 || (terminateBottom && bottoms.size > 0)
-            ? 'conflicting_cursors'
-            : 'no_terminal_evidence',
+        conflicts.size
+          ? 'conflicting_identity'
+          : malformed
+            ? 'malformed_instructions'
+            : bottoms.size > 1 || (terminateBottom && bottoms.size > 0)
+              ? 'conflicting_cursors'
+              : optionalErrors
+                ? 'optional_field_error'
+                : contextOnlyMembership
+                  ? 'no_direct_membership_evidence'
+                  : 'no_terminal_evidence',
       ),
     };
   }
@@ -270,11 +590,17 @@ export function captureTimelinePage(
     return {
       success: true,
       tweets: resultTweets,
-      ...opaqueMembership,
+      ...pageMetadata,
       nextCursor,
       pageOutcome: nextCursor === requestCursor ? 'stalled' : 'continuation',
       ...(nextCursor === requestCursor ? { pageDiagnostic: diagnostic('repeated_cursor') } : {}),
     };
   }
-  return { success: true, tweets: resultTweets, ...opaqueMembership, pageOutcome: 'terminal' };
+  return {
+    success: true,
+    tweets: resultTweets,
+    ...pageMetadata,
+    pageOutcome: 'terminal',
+    terminalEvidence: terminateBottom ? 'bottom' : 'inferred',
+  };
 }

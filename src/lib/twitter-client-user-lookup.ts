@@ -1,8 +1,10 @@
-import { classifyReadError, isQueryCompatibilityError, readErrorCode } from './capture-page.js';
+import { isQueryCompatibilityError, readErrorCode, readHttpFailure } from './capture-page.js';
 import { normalizeHandle } from './normalize-handle.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import type { AboutAccountResult, ErrorCode } from './twitter-client-types.js';
+
+const USER_ID_PATTERN = /^[1-9]\d{0,29}$/;
 
 /** Result of username to userId lookup */
 export interface UserLookupResult {
@@ -77,20 +79,13 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             headers: this.getHeaders(),
           });
 
-          if ([401, 403, 429].includes(response.status)) {
-            const error = `HTTP ${response.status}`;
-            return { success: false, error, errorCode: classifyReadError(error, response.status) };
-          }
-
           if (!response.ok) {
-            const text = await response.text();
-            if (response.status === 404) {
-              // Try next query ID
+            const failure = await readHttpFailure(response);
+            if (failure.had404) {
               lastError = `HTTP ${response.status}`;
               continue;
             }
-            const error = `HTTP ${response.status}: ${text.slice(0, 200)}`;
-            return { success: false, error, errorCode: classifyReadError(error, response.status) };
+            return failure;
           }
 
           const data = (await response.json()) as {
@@ -102,6 +97,7 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
                   legacy?: {
                     screen_name?: string;
                     name?: string;
+                    id_str?: string;
                   };
                   core?: {
                     screen_name?: string;
@@ -136,7 +132,13 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
           const username = userResult?.legacy?.screen_name ?? userResult?.core?.screen_name;
           const name = userResult?.legacy?.name ?? userResult?.core?.name;
 
-          if (userId && username) {
+          if (
+            userId &&
+            USER_ID_PATTERN.test(userId) &&
+            username &&
+            normalizeHandle(username) &&
+            (userResult?.legacy?.id_str === undefined || userResult.legacy.id_str === userId)
+          ) {
             return {
               success: true,
               userId,
@@ -199,29 +201,27 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             headers: this.getHeaders(),
           });
 
-          if ([401, 403, 429].includes(response.status)) {
-            const error = `HTTP ${response.status}`;
-            return { success: false, error, errorCode: classifyReadError(error, response.status) };
-          }
-
           if (!response.ok) {
-            const text = await response.text();
-            if (response.status === 404) {
+            const failure = await readHttpFailure(response);
+            if (failure.had404) {
               return { success: false, error: `User @${cleanUsername} not found`, errorCode: 'unavailable' };
             }
-            const error = `HTTP ${response.status}: ${text.slice(0, 200)}`;
-            return { success: false, error, errorCode: classifyReadError(error, response.status) };
+            return failure;
           }
 
           const data = (await response.json()) as {
             id_str?: string;
             id?: number;
+            errors?: Array<{ message?: string; code?: number }>;
             screen_name?: string;
             name?: string;
           };
 
-          const userId = data.id_str ?? (data.id ? String(data.id) : null);
-          if (!userId) {
+          if (data.errors?.length) {
+            return { success: false, error: 'Could not determine profile', errorCode: readErrorCode(data.errors) };
+          }
+          const userId = data.id_str ?? (Number.isSafeInteger(data.id) ? String(data.id) : null);
+          if (!userId || !USER_ID_PATTERN.test(userId)) {
             lastError = 'Could not parse user ID from response';
             continue;
           }

@@ -1,21 +1,72 @@
+import {
+  onlyOptionalReadErrors,
+  type ReadError,
+  readErrorCode,
+  readHttpFailure,
+  tweetIdentity,
+} from './capture-page.js';
 import { paginateCursor } from './paginate-cursor.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import { buildArticleFeatures, buildArticleFieldToggles, buildTweetDetailFeatures } from './twitter-client-features.js';
-import type { GetTweetResult, GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
+import type { ErrorCode, GetTweetResult, GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
 import {
+  collectTweetResultsFromEntry,
   extractArticleText,
   extractCursorFromInstructions,
   findTweetInInstructions,
   firstText,
   mapTweetResult,
   parseTweetsFromInstructions,
+  type TweetInstructions,
+  unwrapTweetResult,
 } from './twitter-client-utils.js';
+
+interface TweetDetailData {
+  tweetResult?: { result?: GraphqlTweetResult };
+  threaded_conversation_with_injections_v2?: { instructions?: TweetInstructions };
+}
+
+function findFocalTweet(data: TweetDetailData, tweetId: string) {
+  const direct = unwrapTweetResult(data.tweetResult?.result);
+  return direct?.rest_id === tweetId
+    ? direct
+    : findTweetInInstructions(data.threaded_conversation_with_injections_v2?.instructions, tweetId);
+}
+
+function verifiedFocalTweet(data: TweetDetailData, tweetId: string) {
+  const direct = data.tweetResult?.result;
+  if (direct && unwrapTweetResult(direct)?.rest_id !== tweetId) {
+    return undefined;
+  }
+  const matching = direct ? [direct] : [];
+  for (const instruction of data.threaded_conversation_with_injections_v2?.instructions ?? []) {
+    for (const entry of instruction.entries ?? []) {
+      matching.push(...collectTweetResultsFromEntry(entry).filter((result) => result.rest_id === tweetId));
+    }
+  }
+  const authors = new Map<string, string>();
+  for (const result of matching) {
+    const identities = tweetIdentity(result);
+    if (!identities) {
+      return undefined;
+    }
+    for (const { id, author } of identities) {
+      const previous = authors.get(id);
+      if (previous !== undefined && previous !== author) {
+        return undefined;
+      }
+      authors.set(id, author);
+    }
+  }
+  return unwrapTweetResult(matching[0]);
+}
 
 /** Options for tweet fetching methods */
 export interface TweetFetchOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
+  captureRead?: boolean;
 }
 
 /** Options for paginated tweet detail fetch */
@@ -48,7 +99,8 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
     private async fetchUserArticlePlainText(
       userId: string,
       tweetId: string,
-    ): Promise<{ title?: string; plainText?: string }> {
+      captureRead: boolean,
+    ): Promise<{ title?: string; plainText?: string; error?: string; errorCode?: ErrorCode }> {
       const variables = {
         userId,
         count: 20,
@@ -79,24 +131,23 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
       try {
         const response = await this.fetchWithTimeout(url, { method: 'GET', headers: this.getHeaders() });
         if (!response.ok) {
+          if (captureRead) {
+            const failure = await readHttpFailure(response);
+            if (failure.errorCode !== 'upstream' && failure.errorCode !== 'unavailable') {
+              return failure;
+            }
+          }
           return {};
         }
 
         const data = (await response.json()) as {
+          errors?: ReadError[];
           data?: {
             user?: {
               result?: {
                 timeline?: {
                   timeline?: {
-                    instructions?: Array<{
-                      entries?: Array<{
-                        content?: {
-                          itemContent?: {
-                            tweet_results?: { result?: GraphqlTweetResult };
-                          };
-                        };
-                      }>;
-                    }>;
+                    instructions?: TweetInstructions;
                   };
                 };
               };
@@ -104,51 +155,39 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
           };
         };
 
-        const instructions = data.data?.user?.result?.timeline?.timeline?.instructions ?? [];
-        for (const instruction of instructions) {
-          for (const entry of instruction.entries ?? []) {
-            const result = entry.content?.itemContent?.tweet_results?.result;
-            if (result?.rest_id !== tweetId) {
-              continue;
-            }
-            const articleResult = result.article?.article_results?.result;
-            const title = firstText(articleResult?.title, result.article?.title);
-            const plainText = firstText(articleResult?.plain_text, result.article?.plain_text);
-            return { title, plainText };
+        if (captureRead && data.errors?.length) {
+          const errorCode = readErrorCode(data.errors);
+          if (errorCode !== 'upstream' && errorCode !== 'unavailable') {
+            return { error: 'Article lookup failed', errorCode };
+          }
+          if (!onlyOptionalReadErrors(data.errors)) {
+            return {};
           }
         }
+
+        const instructions = data.data?.user?.result?.timeline?.timeline?.instructions ?? [];
+        const result = captureRead
+          ? verifiedFocalTweet({ threaded_conversation_with_injections_v2: { instructions } }, tweetId)
+          : findTweetInInstructions(instructions, tweetId);
+        if (captureRead && result && tweetIdentity(result)?.[0]?.author !== userId) {
+          return {};
+        }
+        const article = result?.article;
+        const articleResult = article?.article_results?.result;
+        return {
+          title: firstText(articleResult?.title, article?.title),
+          plainText: firstText(articleResult?.plain_text, article?.plain_text),
+        };
       } catch {
         return {};
       }
-
-      return {};
     }
 
     private async fetchTweetDetail(
       tweetId: string,
       cursor?: string,
-    ): Promise<
-      | {
-          success: true;
-          data: {
-            tweetResult?: { result?: GraphqlTweetResult };
-            threaded_conversation_with_injections_v2?: {
-              instructions?: Array<{
-                entries?: Array<{
-                  content?: {
-                    itemContent?: {
-                      tweet_results?: {
-                        result?: GraphqlTweetResult;
-                      };
-                    };
-                  };
-                }>;
-              }>;
-            };
-          };
-        }
-      | { success: false; error: string }
-    > {
+      captureRead = false,
+    ): Promise<{ success: true; data: TweetDetailData } | { success: false; error: string; errorCode?: ErrorCode }> {
       const variables = {
         focalTweetId: tweetId,
         with_rux_injections: false,
@@ -191,31 +230,26 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
       try {
         const parseResponse = async (response: Response) => {
           if (!response.ok) {
+            if (captureRead) {
+              return readHttpFailure(response);
+            }
             const text = await response.text();
             return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}` };
           }
 
           const data = (await response.json()) as {
-            data?: {
-              tweetResult?: { result?: GraphqlTweetResult };
-              threaded_conversation_with_injections_v2?: {
-                instructions?: Array<{
-                  entries?: Array<{
-                    content?: {
-                      itemContent?: {
-                        tweet_results?: {
-                          result?: GraphqlTweetResult;
-                        };
-                      };
-                    };
-                  }>;
-                }>;
-              };
-            };
-            errors?: Array<{ message: string; code?: number }>;
+            data?: TweetDetailData;
+            errors?: ReadError[];
           };
 
           if (data.errors && data.errors.length > 0) {
+            if (captureRead && !onlyOptionalReadErrors(data.errors)) {
+              return {
+                success: false as const,
+                error: 'Tweet detail request failed',
+                errorCode: readErrorCode(data.errors),
+              };
+            }
             // Twitter API sometimes returns partial errors (e.g., is_translatable failures)
             // alongside valid tweet/thread data. Only fail if nothing useful is present.
             const hasUsableData = Boolean(
@@ -244,7 +278,13 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
             });
 
             if (response.status !== 404) {
-              return await parseResponse(response);
+              return parseResponse(response);
+            }
+            if (captureRead) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                return failure;
+              }
             }
 
             had404 = true;
@@ -256,7 +296,13 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
             });
 
             if (postResponse.status !== 404) {
-              return await parseResponse(postResponse);
+              return parseResponse(postResponse);
+            }
+            if (captureRead) {
+              const failure = await readHttpFailure(postResponse);
+              if (!failure.had404) {
+                return failure;
+              }
             }
 
             lastError = 'HTTP 404';
@@ -270,7 +316,7 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
           return firstAttempt;
         }
 
-        if (had404) {
+        if (had404 && (!captureRead || !('errorCode' in firstAttempt) || !firstAttempt.errorCode)) {
           await this.refreshQueryIds();
           return await tryOnce();
         }
@@ -285,31 +331,15 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
      * Get tweet details by ID
      */
     async getTweet(tweetId: string, options: TweetFetchOptions = {}): Promise<GetTweetResult> {
-      const { includeRaw = false } = options;
-      const response = await this.fetchTweetDetail(tweetId);
+      const { includeRaw = false, captureRead = false } = options;
+      const response = await this.fetchTweetDetail(tweetId, undefined, captureRead);
       if (!response.success) {
         return response;
       }
 
-      const tweetResult =
-        (response.data.tweetResult as { result?: GraphqlTweetResult } | undefined)?.result ??
-        findTweetInInstructions(
-          response.data.threaded_conversation_with_injections_v2?.instructions as
-            | Array<{
-                entries?: Array<{
-                  content?: {
-                    itemContent?: {
-                      tweet_results?: {
-                        result?: GraphqlTweetResult;
-                      };
-                    };
-                  };
-                }>;
-              }>
-            | undefined,
-          tweetId,
-        );
-
+      const tweetResult = captureRead
+        ? verifiedFocalTweet(response.data, tweetId)
+        : findFocalTweet(response.data, tweetId);
       const mapped = mapTweetResult(tweetResult, { quoteDepth: this.quoteDepth, includeRaw });
       if (mapped) {
         if (tweetResult?.article) {
@@ -318,7 +348,10 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
           if (title && (!articleText || articleText.trim() === title.trim())) {
             const userId = tweetResult.core?.user_results?.result?.rest_id;
             if (userId) {
-              const fallback = await this.fetchUserArticlePlainText(userId, tweetId);
+              const fallback = await this.fetchUserArticlePlainText(userId, tweetId, captureRead);
+              if (fallback.errorCode) {
+                return { success: false, error: fallback.error, errorCode: fallback.errorCode };
+              }
               if (fallback.plainText) {
                 mapped.text = fallback.title ? `${fallback.title}\n\n${fallback.plainText}` : fallback.plainText;
               }
@@ -327,7 +360,12 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
         }
         return { success: true, tweet: mapped };
       }
-      return { success: false, error: 'Tweet not found in response' };
+      const errorCode = captureRead
+        ? response.data.tweetResult?.result || findFocalTweet(response.data, tweetId)
+          ? 'identity_conflict'
+          : 'unavailable'
+        : undefined;
+      return { success: false, error: 'Tweet not found in response', ...(errorCode ? { errorCode } : {}) };
     }
 
     /**
@@ -360,8 +398,7 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
       const instructions = response.data.threaded_conversation_with_injections_v2?.instructions;
       const tweets = parseTweetsFromInstructions(instructions, { quoteDepth: this.quoteDepth, includeRaw });
 
-      const target = tweets.find((t) => t.id === tweetId);
-      const rootId = target?.conversationId || tweetId;
+      const rootId = findFocalTweet(response.data, tweetId)?.legacy?.conversation_id_str || tweetId;
       const thread = tweets.filter((tweet) => tweet.conversationId === rootId);
 
       thread.sort((a, b) => {
@@ -404,11 +441,8 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
         return { success: true, tweets: result.items, nextCursor: result.nextCursor };
       }
 
-      if (result.items) {
-        return { success: false, tweets: result.items, nextCursor: result.nextCursor, error: result.error };
-      }
-
-      return { success: false, error: result.error };
+      const { items, ...failure } = result;
+      return items ? { ...failure, tweets: items } : failure;
     }
 
     /**
@@ -434,8 +468,22 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
           const tweets = parseTweetsFromInstructions(instructions, { quoteDepth: this.quoteDepth, includeRaw });
 
           if (!rootId) {
-            const target = tweets.find((t) => t.id === tweetId);
-            rootId = target?.conversationId || tweetId;
+            rootId = findFocalTweet(response.data, tweetId)?.legacy?.conversation_id_str;
+            if (!rootId && tweets.some((tweet) => tweet.conversationId === tweetId)) {
+              rootId = tweetId;
+            }
+            // Continuations can omit the focal reply. Resolve it once without
+            // a cursor, keeping the lookup page out of the resumed results.
+            if (!rootId && cursor) {
+              const focal = await this.fetchTweetDetail(tweetId);
+              if (!focal.success) {
+                return focal;
+              }
+              rootId = findFocalTweet(focal.data, tweetId)?.legacy?.conversation_id_str;
+            }
+            if (!rootId) {
+              return { success: false as const, error: 'Could not determine conversation ID for the requested tweet' };
+            }
           }
 
           const threadTweets = tweets.filter((tweet) => tweet.conversationId === rootId);
@@ -455,11 +503,8 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
         return { success: true, tweets: sortedTweets, nextCursor: result.nextCursor };
       }
 
-      if (result.items) {
-        return { success: false, tweets: sortedTweets, nextCursor: result.nextCursor, error: result.error };
-      }
-
-      return { success: false, error: result.error };
+      const { items, ...failure } = result;
+      return items ? { ...failure, tweets: sortedTweets } : failure;
     }
   }
 

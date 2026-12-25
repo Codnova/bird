@@ -1,4 +1,4 @@
-import { classifyReadError, readErrorCode } from './capture-page.js';
+import { readErrorCode, readHttpFailure } from './capture-page.js';
 import { normalizeHandle } from './normalize-handle.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
@@ -196,11 +196,11 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
       for (const url of candidateUrls) {
         try {
           const response = await this.fetchWithTimeout(url, { method: 'GET', headers: this.getHeaders() });
-          if ([401, 403, 429].includes(response.status)) {
-            const error = `HTTP ${response.status}`;
-            return { success: false, error, errorCode: classifyReadError(error, response.status) };
-          }
           if (!response.ok) {
+            const failure = await readHttpFailure(response);
+            if (failure.errorCode !== 'upstream') {
+              return { success: false, error: failure.error, errorCode: failure.errorCode };
+            }
             lastError = `HTTP ${response.status}`;
             continue;
           }
@@ -212,7 +212,7 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
             id_str?: string;
             screen_name?: string;
             name?: string;
-            user?: { id_str?: string; id?: string; screen_name?: string; name?: string };
+            user?: { id_str?: string; id?: string | number; screen_name?: string; name?: string };
             errors?: Array<{ message?: string; code?: number }>;
           };
           if (data.errors?.length) {
@@ -237,11 +237,16 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
             return { success: false, error: 'Could not determine current user from response', errorCode: 'auth' };
           }
 
-          const result = acceptedUser(
-            data.user_id ?? data.user_id_str ?? data.id_str ?? data.user?.id_str ?? data.user?.id,
-            data.screen_name ?? data.user?.screen_name,
-            data.name ?? data.user?.name,
-          );
+          const ids = [data.user_id, data.user_id_str, data.id_str, data.user?.id_str, data.user?.id].flatMap((id) => {
+            if (typeof id === 'string') {
+              return [id];
+            }
+            return Number.isSafeInteger(id) ? [String(id)] : [];
+          });
+          if (new Set(ids).size > 1) {
+            return { success: false, error: 'Authenticated account is missing or ambiguous', errorCode: 'auth' };
+          }
+          const result = acceptedUser(ids[0], data.screen_name ?? data.user?.screen_name, data.name ?? data.user?.name);
           if (result) {
             return result;
           }

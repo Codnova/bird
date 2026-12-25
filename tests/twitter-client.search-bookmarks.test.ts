@@ -547,6 +547,7 @@ describe('TwitterClient bookmarks', () => {
     expect(parsedVars.count).toBe(2);
     const parsedFeatures = JSON.parse(new URL(url as string).searchParams.get('features') as string);
     expect(parsedFeatures.graphql_timeline_v2_bookmark_timeline).toBe(true);
+    expect(parsedFeatures.graphql_is_translatable_rweb_tweet_is_translatable_enabled).toBe(false);
   });
 
   it('paginates bookmarks when fetching all', async () => {

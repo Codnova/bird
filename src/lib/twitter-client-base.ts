@@ -4,6 +4,19 @@ import { type OperationName, QUERY_IDS, TARGET_QUERY_ID_OPERATIONS } from './twi
 import type { CurrentUserResult, TwitterClientOptions } from './twitter-client-types.js';
 import { normalizeQuoteDepth } from './twitter-client-utils.js';
 
+const DECIMAL_SECONDS = /^\d+$/;
+
+function responseRetryAt(headers: Headers, status: number): string | undefined {
+  const now = Date.now();
+  const retry = headers.get('retry-after');
+  const reset = status === 429 ? headers.get('x-rate-limit-reset') : null;
+  const times = [
+    retry === null ? NaN : DECIMAL_SECONDS.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry),
+    reset !== null && DECIMAL_SECONDS.test(reset) ? Number(reset) * 1000 : NaN,
+  ].filter((value) => Number.isFinite(value) && value >= now && value <= 8.64e15);
+  return times.length ? new Date(Math.max(...times)).toISOString() : undefined;
+}
+
 // biome-ignore lint/suspicious/noExplicitAny: TS mixin base constructor requirement.
 export type Constructor<T = object> = new (...args: any[]) => T;
 // biome-ignore lint/suspicious/noExplicitAny: TS mixin base constructor requirement.
@@ -13,6 +26,10 @@ export type Mixin<TBase extends AbstractConstructor<TwitterClientBase>, TAdded> 
 ) => TwitterClientBase & TAdded;
 
 export abstract class TwitterClientBase {
+  /** Transport attempts on this client, including lookups and retries. */
+  upstreamRequests = 0;
+  upstreamStatus?: number;
+  upstreamRetryAt?: string;
   protected authToken: string;
   protected ct0: string;
   protected cookieHeader: string;
@@ -55,7 +72,10 @@ export abstract class TwitterClientBase {
       return;
     }
     try {
-      await runtimeQueryIds.refresh(TARGET_QUERY_ID_OPERATIONS, { force: true });
+      await runtimeQueryIds.refresh(TARGET_QUERY_ID_OPERATIONS, {
+        force: true,
+        onRequest: () => this.upstreamRequests++,
+      });
     } catch {
       // ignore refresh failures; callers will fall back to baked-in IDs
     }
@@ -84,17 +104,28 @@ export abstract class TwitterClientBase {
   }
 
   protected async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    this.upstreamRequests++;
+    this.upstreamStatus = undefined;
+    this.upstreamRetryAt = undefined;
     if (!this.timeoutMs || this.timeoutMs <= 0) {
-      return fetch(url, init);
+      return this.observeResponse(await fetch(url, init));
     }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: controller.signal });
+      return this.observeResponse(await fetch(url, { ...init, signal: controller.signal }));
     } finally {
       clearTimeout(timeoutId);
     }
+  }
+
+  private observeResponse(response: Response): Response {
+    this.upstreamStatus = response.status;
+    if (response.headers) {
+      this.upstreamRetryAt = responseRetryAt(response.headers, response.status);
+    }
+    return response;
   }
 
   protected getHeaders(): Record<string, string> {

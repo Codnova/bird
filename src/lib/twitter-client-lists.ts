@@ -1,4 +1,4 @@
-import { captureTimelinePage, classifyReadError, isQueryCompatibilityError, readErrorCode } from './capture-page.js';
+import { captureTimelinePage, classifyReadError, readHttpFailure, requiredReadFailure } from './capture-page.js';
 // ABOUTME: Mixin for Twitter Lists GraphQL operations.
 // ABOUTME: Provides methods to fetch user's owned lists, memberships, and list timelines.
 
@@ -355,7 +355,7 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
       limit: number,
       options: TimelinePaginationOptions = {},
     ): Promise<SearchResult> {
-      const features = buildListsFeatures();
+      const features = buildListsFeatures(options.capturePage);
       const pageSize = 20;
       const seen = new Set<string>();
       const tweets: TweetData[] = [];
@@ -388,6 +388,16 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
               method: 'GET',
               headers: this.getHeaders(),
             });
+
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                return failure;
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
 
             if (response.status === 404) {
               had404 = true;
@@ -438,20 +448,16 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
             };
 
             if (options.capturePage) {
-              if (data.errors?.length) {
-                const error = data.errors.map((e) => e.message).join(', ');
-                const errorCode = readErrorCode(data.errors);
-                return {
-                  success: false as const,
-                  error,
-                  errorCode,
-                  had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
-                };
+              const failure = requiredReadFailure(data.errors);
+              if (failure) {
+                return failure;
               } else {
                 const captureResult = captureTimelinePage(
                   data.data?.list?.tweets_timeline?.timeline?.instructions,
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
+                  undefined,
+                  Boolean(data.errors?.length),
                 );
                 return {
                   success: true as const,

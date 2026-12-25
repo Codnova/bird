@@ -154,7 +154,7 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
             : await client.getListTimeline(listId, count, timelineOptions);
 
         if (capturePage) {
-          printCaptureResult(result);
+          printCaptureResult(result, client);
           return;
         }
         if (result.success) {

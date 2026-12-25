@@ -57,6 +57,15 @@ describe('TwitterClient getCurrentUser', () => {
     expect(result.user).toEqual({ id: '999', username: 'fixture', name: 'fixture' });
   });
 
+  it('rejects a fallback response with contradictory signed-in account IDs', async () => {
+    mockFetch
+      .mockResolvedValueOnce(new Response('', { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ ...account, user: { id_str: '999' } }));
+    const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();
+    expect(result).toMatchObject({ success: false, errorCode: 'auth' });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
   it('returns error when response lacks identifiers and does not guess from HTML or public profiles', async () => {
     mockFetch.mockImplementation(async () => Response.json({ language: 'en' }));
     const result = await new TwitterClient({ cookies: validCookies }).getCurrentUser();

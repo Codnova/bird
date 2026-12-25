@@ -83,7 +83,7 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
             : await client.search(query, count, searchOptions);
 
         if (capturePage) {
-          printCaptureResult(result);
+          printCaptureResult(result, client);
           return;
         }
         if (result.success) {

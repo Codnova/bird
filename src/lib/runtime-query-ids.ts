@@ -73,9 +73,14 @@ export type RuntimeQueryIdStore = {
   ttlMs: number;
   getSnapshotInfo: () => Promise<RuntimeQueryIdSnapshotInfo | null>;
   getQueryId: (operationName: string) => Promise<string | null>;
-  refresh: (operationNames: string[], opts?: { force?: boolean }) => Promise<RuntimeQueryIdSnapshotInfo | null>;
+  refresh: (operationNames: string[], opts?: RefreshOptions) => Promise<RuntimeQueryIdSnapshotInfo | null>;
   clearMemory: () => void;
 };
+
+interface RefreshOptions {
+  force?: boolean;
+  onRequest?: () => void;
+}
 
 async function fetchText(fetchImpl: typeof fetch, url: string): Promise<string> {
   const response = await fetchImpl(url, { headers: HEADERS });
@@ -277,7 +282,7 @@ export function createRuntimeQueryIdStore(options: RuntimeQueryIdsOptions = {}):
 
   const refresh = async (
     operationNames: string[],
-    opts: { force?: boolean } = {},
+    opts: RefreshOptions = {},
   ): Promise<RuntimeQueryIdSnapshotInfo | null> => {
     if (refreshInFlight) {
       return refreshInFlight;
@@ -290,8 +295,12 @@ export function createRuntimeQueryIdStore(options: RuntimeQueryIdsOptions = {}):
       }
 
       const targets = new Set(operationNames);
-      const bundleUrls = await discoverBundles(fetchImpl);
-      const discovered = await fetchAndExtract(fetchImpl, bundleUrls, targets);
+      const measuredFetch: typeof fetch = (url, init) => {
+        opts.onRequest?.();
+        return fetchImpl(url, init);
+      };
+      const bundleUrls = await discoverBundles(measuredFetch);
+      const discovered = await fetchAndExtract(measuredFetch, bundleUrls, targets);
       if (discovered.size === 0) {
         return current ?? null;
       }

@@ -307,7 +307,7 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
             : await client.getLikes(count, timelineOptions);
 
         if (capturePage) {
-          printCaptureResult(result);
+          printCaptureResult(result, client);
           return;
         }
 

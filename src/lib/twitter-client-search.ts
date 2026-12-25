@@ -2,8 +2,8 @@ import {
   type CaptureOptions,
   captureTimelinePage,
   classifyReadError,
-  isQueryCompatibilityError,
-  readErrorCode,
+  readHttpFailure,
+  requiredReadFailure,
 } from './capture-page.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
@@ -116,6 +116,17 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               body: JSON.stringify({ features, queryId }),
             });
 
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                const retry = failure.compatibilityFailure && [400, 422].includes(response.status);
+                return { ...failure, had404: retry };
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
+
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
@@ -187,20 +198,16 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
             };
 
             if (options.capturePage) {
-              if (data.errors?.length) {
-                const error = data.errors.map((e) => e.message).join(', ');
-                const errorCode = readErrorCode(data.errors);
-                return {
-                  success: false as const,
-                  error,
-                  errorCode,
-                  had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
-                };
+              const failure = requiredReadFailure(data.errors);
+              if (failure) {
+                return failure;
               } else {
                 const captureResult = captureTimelinePage(
                   data.data?.search_by_raw_query?.search_timeline?.timeline?.instructions,
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
+                  undefined,
+                  Boolean(data.errors?.length),
                 );
                 return {
                   success: true as const,

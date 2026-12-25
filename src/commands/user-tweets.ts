@@ -5,6 +5,8 @@ import type { CliContext } from '../cli/shared.js';
 import { normalizeHandle } from '../lib/normalize-handle.js';
 import { TwitterClient } from '../lib/twitter-client.js';
 
+const USER_ID = /^[1-9][0-9]{0,29}$/;
+
 export function registerUserTweetsCommand(program: Command, ctx: CliContext): void {
   const formatExample = (cmd: string, desc: string): string =>
     `  ${ctx.colors.command(cmd)}\n    ${ctx.colors.muted(desc)}`;
@@ -17,6 +19,7 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
     .option('--max-pages <number>', 'Stop after N pages (max: 10)')
     .option('--delay <ms>', 'Delay in ms between page fetches', '1000')
     .option('--cursor <string>', 'Resume pagination from a cursor')
+    .option('--user-id <id>', 'Use a previously resolved numeric account ID for --capture-page')
     .option('--capture-page', 'Fetch exactly one whole upstream page with explicit JSON outcome')
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
@@ -41,6 +44,7 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           delay?: string;
           cursor?: string;
           capturePage?: boolean;
+          userId?: string;
           json?: boolean;
           jsonFull?: boolean;
         },
@@ -64,6 +68,12 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           process.exit(2);
         }
         const pageDelayMs = delayParsed.value;
+
+        if (cmdOpts.userId !== undefined && (!capturePage || !USER_ID.test(cmdOpts.userId))) {
+          console.error(`${ctx.p('err')}--user-id requires --capture-page and a positive numeric ID.`);
+          process.exitCode = 2;
+          return;
+        }
 
         // Validate inputs
         if (!Number.isFinite(count) || count <= 0) {
@@ -108,12 +118,12 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
 
         const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
 
-        // Look up user ID from username
-        console.error(`${ctx.p('info')}Looking up @${username}...`);
-        const userLookup = await client.getUserIdByUsername(username);
+        const userLookup = cmdOpts.userId
+          ? { success: true as const, userId: cmdOpts.userId, username, name: undefined }
+          : await client.getUserIdByUsername(username);
         if (!userLookup.success || !userLookup.userId) {
           if (capturePage) {
-            printCaptureFailure(userLookup.error ?? 'Profile unavailable', userLookup.errorCode);
+            printCaptureFailure(userLookup.error ?? 'Profile unavailable', userLookup.errorCode, client);
             return;
           }
           console.error(`${ctx.p('err')}${userLookup.error || `Could not find user @${username}`}`);
@@ -136,7 +146,7 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
         });
 
         if (capturePage) {
-          printCaptureResult(result);
+          printCaptureResult(result, client);
           return;
         }
         if (result.success) {

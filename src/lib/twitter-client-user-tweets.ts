@@ -2,8 +2,8 @@ import {
   type CaptureOptions,
   captureTimelinePage,
   classifyReadError,
-  isQueryCompatibilityError,
-  readErrorCode,
+  readHttpFailure,
+  requiredReadFailure,
 } from './capture-page.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
@@ -111,6 +111,16 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
               headers: this.getHeaders(),
             });
 
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                return failure;
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
+
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
@@ -140,6 +150,8 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
               data?: {
                 user?: {
                   result?: {
+                    rest_id?: string;
+                    __typename?: string;
                     timeline?: {
                       timeline?: {
                         instructions?: Array<{
@@ -193,20 +205,33 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
             };
 
             if (options.capturePage) {
-              if (data.errors?.length) {
-                const error = data.errors.map((e) => e.message).join(', ');
-                const errorCode = readErrorCode(data.errors);
-                return {
-                  success: false as const,
-                  error,
-                  errorCode,
-                  had404: errorCode === 'upstream' && isQueryCompatibilityError(data.errors),
-                };
+              const failure = requiredReadFailure(data.errors);
+              if (failure) {
+                return failure;
               } else {
+                if (data.data?.user?.result?.__typename === 'UserUnavailable') {
+                  return {
+                    success: false as const,
+                    error: 'User unavailable',
+                    errorCode: 'unavailable' as const,
+                    had404: false,
+                  };
+                }
+                const observedId = data.data?.user?.result?.rest_id;
+                if (observedId !== undefined && observedId !== userId) {
+                  return {
+                    success: false as const,
+                    error: 'Timeline account mismatch',
+                    errorCode: 'upstream' as const,
+                    had404: false,
+                  };
+                }
                 const captureResult = captureTimelinePage(
                   data.data?.user?.result?.timeline?.timeline?.instructions,
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
+                  'account',
+                  Boolean(data.errors?.length),
                 );
                 return {
                   success: true as const,

@@ -36,6 +36,11 @@ const source = [
     wrap: (instructions: unknown) => ({ bookmark_timeline_v2: { timeline: { instructions } } }),
   },
   {
+    name: 'bookmarks',
+    args: ['--folder-id', '123456789'],
+    wrap: (instructions: unknown) => ({ bookmark_collection_timeline: { timeline: { instructions } } }),
+  },
+  {
     name: 'likes',
     args: [],
     wrap: (instructions: unknown) => ({
@@ -157,7 +162,8 @@ function buildProgram() {
   return program;
 }
 
-describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
+describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
+  const membership = name === 'bookmarks' || name === 'likes';
   it.each(cases)('$name page result', async (fixture) => {
     const upstream = vi.fn(async (url: string) =>
       url.includes('account/multi/list.json')
@@ -179,7 +185,7 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
       '--cursor',
       'prior',
     ]);
-    expect(upstream).toHaveBeenCalledTimes(name === 'user-tweets' || name === 'likes' ? 2 : 1);
+    expect(upstream).toHaveBeenCalledTimes(name === 'user-tweets' || membership ? 2 : 1);
     expect(stdout).toHaveBeenCalledTimes(1);
     const raw = stdout.mock.calls[0][0] as string;
     const result = JSON.parse(raw);
@@ -189,12 +195,24 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     expect(process.exitCode).toBe(fixture.code);
     expect(result.pageDiagnostic !== undefined).toBe(fixture.outcome === 'stalled' || fixture.outcome === 'invalid');
     expect(result.owner).toEqual(
-      name === 'likes' && (fixture.code === undefined || fixture.expectedCount > 0)
+      membership && (fixture.code === undefined || fixture.expectedCount > 0)
         ? { id: '100', handle: 'fixture' }
         : undefined,
     );
+    expect(result.terminalEvidence).toBe(fixture.outcome === 'terminal' ? 'bottom' : undefined);
+    const roles =
+      membership && Array.isArray(fixture.instructions) && fixture.instructions.length
+        ? result.tweets.map(({ id }: { id: string }) => ({
+            entryId: `tweet-${id}`,
+            postId: id,
+            role: 'direct',
+          }))
+        : undefined;
+    expect(result.membershipEntries).toEqual(roles);
     delete result.owner;
-    const comparable = name === 'likes' ? JSON.stringify(result, null, 2) : raw;
+    delete result.terminalEvidence;
+    delete result.membershipEntries;
+    const comparable = JSON.stringify(result, null, 2);
     const fixtureName = `${fixture.name}.json`;
     const fixturePath = join(import.meta.dirname, 'fixtures', 'capture-page', fixtureName);
     if (process.env.BIRD_UPDATE_CAPTURE_FIXTURES === '1') {
@@ -202,6 +220,32 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
       writeFileSync(fixturePath, `${comparable}\n`);
     }
     expect(`${comparable}\n`).toBe(readFileSync(fixturePath, 'utf8'));
+  });
+
+  it('distinguishes inferred endings from explicit bottom evidence', async () => {
+    const instructions = [
+      add(tweet('101'), cursor('top', 'Top')),
+      { type: 'TimelineTerminateTimeline', direction: 'Top' },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.includes('account/multi/list.json')
+          ? Response.json(identity)
+          : Response.json({ data: url.includes('/UserByScreenName?') ? profile : wrap(instructions) }),
+      ),
+    );
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json-full']);
+    const payload = JSON.parse(stdout.mock.calls[0][0] as string);
+    expect(payload.tweets.map((t: { id: string }) => t.id)).toEqual(['101']);
+    expect(payload.nextCursor).toBeNull();
+    expect(payload.terminalEvidence).toBe(membership ? undefined : 'inferred');
+    expect(payload.pageOutcome).toBe(membership ? 'invalid' : 'terminal');
+    expect(payload.pageDiagnostic?.reason).toBe(membership ? 'no_terminal_evidence' : undefined);
+    expect(payload.owner).toEqual(membership ? { id: '100', handle: 'fixture' } : undefined);
+    expect(process.exitCode).toBe(membership ? 1 : undefined);
   });
 
   it('refreshes and retries only a compatibility failure', async () => {
@@ -224,6 +268,38 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json']);
     expect(JSON.parse(stdout.mock.calls[0][0] as string)).toMatchObject({ pageOutcome: 'terminal' });
     expect(timelineCalls).toBe(2);
+  });
+
+  it('stops on an explicit account challenge without leaking the message or retrying the query', async () => {
+    let attempts = 0;
+    const upstream = vi.fn(async (url: string) => {
+      if (url.includes('account/multi/list.json')) {
+        return Response.json(identity);
+      }
+      if (url.includes('/UserByScreenName?')) {
+        return Response.json({ data: profile });
+      }
+      attempts++;
+      return Response.json({
+        errors: [
+          { message: 'Your account is temporarily locked. Please verify your identity. synthetic-private-content' },
+        ],
+        data: wrap([terminal]),
+      });
+    });
+    vi.stubGlobal('fetch', upstream);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json']);
+    const raw = stdout.mock.calls[0][0] as string;
+    expect(JSON.parse(raw)).toMatchObject({
+      pageOutcome: 'invalid',
+      errorCode: 'verification_required',
+      error: 'Account verification required',
+    });
+    expect(raw).not.toContain('synthetic-private-content');
+    expect(attempts).toBe(1);
+    expect(process.exitCode).toBe(1);
   });
 
   it('does not allow an earlier 404 to mask a later GraphQL rate limit', async () => {
@@ -251,6 +327,37 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     expect(timelineCalls).toBe(name === 'list-timeline' || name === 'user-tweets' ? 1 : 2);
   });
 
+  it('retains validated records alongside an optional annotation failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('account/multi/list.json')) {
+          return Response.json(identity);
+        }
+        if (url.includes('/UserByScreenName?')) {
+          return Response.json({ data: profile });
+        }
+        return Response.json({
+          data: wrap([add(tweet('101')), terminal]),
+          errors: [
+            { message: 'Could not compute translation metadata', path: ['tweet_results', 'result', 'is_translatable'] },
+          ],
+        });
+      }),
+    );
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json']);
+    const payload = JSON.parse(stdout.mock.calls[0][0] as string);
+    expect(payload).toMatchObject({
+      tweets: [{ id: '101' }],
+      pageOutcome: 'invalid',
+      pageDiagnostic: { reason: 'optional_field_error' },
+    });
+    expect(payload.terminalEvidence).toBeUndefined();
+    expect(process.exitCode).toBe(1);
+  });
+
   it.each([
     [429, 'rate_limit'],
     [401, 'auth'],
@@ -266,6 +373,102 @@ describe.each(source)('$name capture CLI', ({ name, args, wrap }) => {
     expect(raw).not.toContain('synthetic-secret-never-log');
     expect(process.exitCode).toBe(1);
     expect(upstream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('account capture recommendations', () => {
+  const suggestion = {
+    entryId: 'who-to-follow-12-user-42',
+    item: {
+      itemContent: {
+        __typename: 'TimelineUser',
+        itemType: 'TimelineUser',
+        user_results: { result: { __typename: 'User', rest_id: '42' } },
+      },
+    },
+  };
+  const moduleOf = (...items: unknown[]) => ({
+    entryId: 'who-to-follow-12',
+    content: { entryType: 'TimelineTimelineModule', __typename: 'TimelineTimelineModule', items },
+  });
+  async function capture(entries: unknown[]) {
+    const timeline = { instructions: [add(...entries)] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        Response.json({
+          data: url.includes('/UserByScreenName?') ? profile : { user: { result: { timeline: { timeline } } } },
+        }),
+      ),
+    );
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'user-tweets', 'fixture', '--capture-page', '--json-full']);
+    return JSON.parse(stdout.mock.calls[0][0] as string);
+  }
+
+  it('skips only a recognized user module and retains posts on either side', async () => {
+    const page = await capture([tweet('101'), moduleOf(suggestion), tweet('102'), cursor('more')]);
+    expect(page).toMatchObject({
+      pageOutcome: 'continuation',
+      nextCursor: 'more',
+      tweets: [{ id: '101' }, { id: '102' }],
+    });
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('retains the real tweet in a mixed module without certifying the page', async () => {
+    const page = await capture([moduleOf(suggestion, { item: tweet('102').content }), cursor('more')]);
+    expect(page).toMatchObject({ pageOutcome: 'invalid', tweets: [{ id: '102' }] });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('does not use suggestions alone as evidence of completion', async () => {
+    const page = await capture([moduleOf(suggestion)]);
+    expect(page).toMatchObject({ pageOutcome: 'invalid', pageDiagnostic: { reason: 'no_terminal_evidence' } });
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe.each(source.filter(({ name }) => name === 'likes' || name === 'bookmarks'))('$name $args capture identity', ({
+  name,
+  args,
+  wrap,
+}) => {
+  it.each([
+    'tweet-102',
+    'tweet-invalid',
+  ])('rejects a conflicting or malformed %s even at an explicit end', async (entryId) => {
+    const instructions = [add(tweet('101'), { ...tweet('103'), entryId }), terminal];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.includes('account/multi/list.json') ? Response.json(identity) : Response.json({ data: wrap(instructions) }),
+      ),
+    );
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json-full']);
+    const payload = JSON.parse(stdout.mock.calls[0][0] as string);
+    expect(payload.pageOutcome).toBe('invalid');
+    expect(payload.terminalEvidence).toBeUndefined();
+    expect(payload.tweets.map((t: { id: string }) => t.id)).toEqual(['101']);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('stops before reading the timeline when the session has ambiguous owners', async () => {
+    const upstream = vi.fn(async () =>
+      Response.json({ users: [...identity.users, { user_id: '200', screen_name: 'other', is_auth_valid: true }] }),
+    );
+    vi.stubGlobal('fetch', upstream);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json-full']);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(stdout.mock.calls[0][0] as string)).toMatchObject({
+      pageOutcome: 'invalid',
+      tweets: [],
+      nextCursor: null,
+    });
+    expect(process.exitCode).toBe(1);
   });
 });
 
@@ -348,6 +551,19 @@ describe('owner-only Likes capture', () => {
       owner: { id: '100', handle: 'fixture' },
     });
     expect(process.exitCode).toBeUndefined();
+  });
+  it('keeps opaque IDs without declaring a cursorless page complete', async () => {
+    const payload = await captureOwnerFixture([add(opaqueEntry('102'))]);
+    expect(payload).toMatchObject({
+      pageOutcome: 'invalid',
+      pageDiagnostic: { reason: 'no_terminal_evidence' },
+      nextCursor: null,
+      tweets: [],
+      unavailablePostIds: ['102'],
+      owner: { id: '100', handle: 'fixture' },
+    });
+    expect(payload.terminalEvidence).toBeUndefined();
+    expect(process.exitCode).toBe(1);
   });
   it('uses a mapped post instead of an opaque duplicate', async () => {
     const payload = await captureOwnerFixture([
@@ -490,4 +706,103 @@ describe('capture error redaction', () => {
       errorCode: 'upstream',
     });
   });
+});
+
+describe('stable account capture', () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it('reads one page by ID and only marks posts seen exclusively as pins', async () => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    const instructions = [
+      { type: 'TimelinePinEntry', entry: tweet('501') },
+      { type: 'TimelinePinEntry', entry: tweet('502') },
+      add(tweet('502'), cursor('older')),
+    ];
+    const upstream = vi.fn(async (_url: string) =>
+      Response.json({ data: { user: { result: { rest_id: '100', timeline: { timeline: { instructions } } } } } }),
+    );
+    vi.stubGlobal('fetch', upstream);
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'user-tweets', 'fixture', '--capture-page', '--user-id', '100']);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(new URL(upstream.mock.calls[0][0]).searchParams.get('variables') ?? '{}').userId).toBe('100');
+    expect(JSON.parse(out.mock.calls[0][0] as string)).toMatchObject({
+      pageOutcome: 'continuation',
+      pinnedPostIds: ['501'],
+      upstreamRequests: 1,
+    });
+  });
+  it('discards a mismatched timeline before returning any posts', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          data: {
+            user: {
+              result: { rest_id: '999', timeline: { timeline: { instructions: [add(tweet('501')), terminal] } } },
+            },
+          },
+        }),
+      ),
+    );
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'user-tweets', 'fixture', '--capture-page', '--user-id', '100']);
+    expect(JSON.parse(out.mock.calls[0][0] as string)).toMatchObject({ pageOutcome: 'invalid', tweets: [] });
+    expect(process.exitCode).toBe(1);
+  });
+  it('rejects invalid ID options before reading', async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal('fetch', upstream);
+    for (const flags of [
+      ['--user-id', '100'],
+      ['--user-id', '1a', '--capture-page'],
+    ]) {
+      await buildProgram().parseAsync(['node', 'bird', 'user-tweets', 'fixture', ...flags]);
+      expect(process.exitCode).toBe(2);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+it('keeps an explicitly unavailable account distinct from a missing timeline', async () => {
+  const fetch = vi.fn(async () => Response.json({ data: { user: { result: { __typename: 'UserUnavailable' } } } }));
+  vi.stubGlobal('fetch', fetch);
+  const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await buildProgram().parseAsync(['node', 'bird', 'user-tweets', 'fixture', '--capture-page', '--user-id', '100']);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(out.mock.calls[0][0] as string)).toMatchObject({
+    pageOutcome: 'invalid',
+    errorCode: 'unavailable',
+    tweets: [],
+  });
+  expect(process.exitCode).toBe(1);
+});
+
+it('reads an older oversized List page without resolving the optional translation field', async () => {
+  const entries = Array.from({ length: 104 }, (_, i) => tweet(String(i + 1)));
+  const fetch = vi.fn(async (url: string) => {
+    const features = JSON.parse(new URL(url).searchParams.get('features') ?? '{}');
+    if (features.graphql_is_translatable_rweb_tweet_is_translatable_enabled !== false) {
+      return Response.json({ errors: [{ message: 'Query: Unspecified' }] });
+    }
+    return Response.json({
+      data: { list: { tweets_timeline: { timeline: { instructions: [add(...entries, cursor('older'))] } } } },
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await buildProgram().parseAsync([
+    'node',
+    'bird',
+    'list-timeline',
+    '1234567890',
+    '--capture-page',
+    '--json-full',
+    '--cursor',
+    'previous',
+  ]);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const result = JSON.parse(out.mock.calls[0][0] as string);
+  expect(result.pageOutcome).toBe('continuation');
+  expect(result.tweets).toHaveLength(104);
+  expect(result.nextCursor).toBe('older');
 });

@@ -580,77 +580,34 @@ export function mapTweetResult(
   return tweetData;
 }
 
+type TweetItem = { itemContent?: { tweet_results?: { result?: GraphqlTweetResult } } };
+type TweetEntry = {
+  content?: TweetItem & {
+    item?: TweetItem;
+    items?: Array<TweetItem & { item?: TweetItem; content?: TweetItem }>;
+  };
+};
+export type TweetInstructions = Array<{ entries?: TweetEntry[] }>;
+
 export function findTweetInInstructions(
-  instructions:
-    | Array<{
-        entries?: Array<{
-          content?: {
-            itemContent?: {
-              tweet_results?: {
-                result?: GraphqlTweetResult;
-              };
-            };
-          };
-        }>;
-      }>
-    | undefined,
+  instructions: TweetInstructions | undefined,
   tweetId: string,
 ): GraphqlTweetResult | undefined {
-  if (!instructions) {
-    return undefined;
-  }
-
-  for (const instruction of instructions) {
-    for (const entry of instruction.entries || []) {
-      const result = entry.content?.itemContent?.tweet_results?.result;
-      if (result?.rest_id === tweetId) {
-        return result;
+  for (const instruction of instructions ?? []) {
+    for (const entry of instruction.entries ?? []) {
+      const match = collectTweetResultsFromEntry(entry).find((result) => result.rest_id === tweetId);
+      if (match) {
+        return match;
       }
     }
   }
-
   return undefined;
 }
 
-export function collectTweetResultsFromEntry(entry: {
-  content?: {
-    itemContent?: {
-      tweet_results?: {
-        result?: GraphqlTweetResult;
-      };
-    };
-    item?: {
-      itemContent?: {
-        tweet_results?: {
-          result?: GraphqlTweetResult;
-        };
-      };
-    };
-    items?: Array<{
-      item?: {
-        itemContent?: {
-          tweet_results?: {
-            result?: GraphqlTweetResult;
-          };
-        };
-      };
-      itemContent?: {
-        tweet_results?: {
-          result?: GraphqlTweetResult;
-        };
-      };
-      content?: {
-        itemContent?: {
-          tweet_results?: {
-            result?: GraphqlTweetResult;
-          };
-        };
-      };
-    }>;
-  };
-}): GraphqlTweetResult[] {
+export function collectTweetResultsFromEntry(entry: TweetEntry): GraphqlTweetResult[] {
   const results: GraphqlTweetResult[] = [];
-  const pushResult = (result?: GraphqlTweetResult) => {
+  const pushResult = (raw?: GraphqlTweetResult) => {
+    const result = unwrapTweetResult(raw);
     if (result?.rest_id) {
       results.push(result);
     }
@@ -675,47 +632,7 @@ export interface ParseTweetsOptions {
 }
 
 export function parseTweetsFromInstructions(
-  instructions:
-    | Array<{
-        entries?: Array<{
-          content?: {
-            itemContent?: {
-              tweet_results?: {
-                result?: GraphqlTweetResult;
-              };
-            };
-            item?: {
-              itemContent?: {
-                tweet_results?: {
-                  result?: GraphqlTweetResult;
-                };
-              };
-            };
-            items?: Array<{
-              item?: {
-                itemContent?: {
-                  tweet_results?: {
-                    result?: GraphqlTweetResult;
-                  };
-                };
-              };
-              itemContent?: {
-                tweet_results?: {
-                  result?: GraphqlTweetResult;
-                };
-              };
-              content?: {
-                itemContent?: {
-                  tweet_results?: {
-                    result?: GraphqlTweetResult;
-                  };
-                };
-              };
-            }>;
-          };
-        }>;
-      }>
-    | undefined,
+  instructions: TweetInstructions | undefined,
   quoteDepthOrOptions: number | ParseTweetsOptions,
 ): TweetData[] {
   const options: ParseTweetsOptions =

@@ -284,6 +284,7 @@ Environment shortcuts:
 
 - `--json` prints raw tweet objects for read/replies/thread/search/mentions/user-tweets/bookmarks/likes.
 - When using `--json` with pagination (`--all`, `--cursor`, `--max-pages`, or for `user-tweets` when `-n > 20`), output is `{ tweets, nextCursor }`.
+- If a paginated `thread` or `replies` command encounters a cursor cycle, it returns partial results with `pageOutcome: "stalled"`, a null cursor and a nonzero exit status. Resuming a thread from a reply can require one extra lookup to identify the original conversation.
 - `read` returns full text for Notes and Articles when present.
 - Use `--plain` for stable, script-friendly output (no emoji, no color).
 
@@ -297,7 +298,11 @@ bird bookmarks --capture-page --cursor "<previous cursor>" --json
 bird likes --all --max-pages 1 --capture-page --json-full --owner-handle "<your handle>"
 ```
 
-Capture mode always prints one JSON object and reads one **whole** upstream timeline page; the count is a request-size hint, not a cap on returned records. It overrides multi-page options and ignores bookmark expansion/filtering flags to preserve actual bookmark membership. Compatibility retries may require additional upstream calls; handle lookup also precedes a user timeline read. Keep ordinary commands for count-limited or expanded output.
+Capture mode always prints one JSON object and reads one **whole** upstream timeline page; the count is a request-size hint, not a cap on returned records. It overrides multi-page options and ignores bookmark expansion/filtering flags to preserve actual bookmark membership. Compatibility retries may require additional upstream calls. User timelines normally look up the handle before reading a page. Keep ordinary commands for count-limited or expanded output.
+
+For a known account, `user-tweets HANDLE --capture-page --user-id ID` uses the numeric ID as the authority and skips the handle lookup. A different ID in the returned timeline stops capture. An explicit `UserUnavailable` result is reported as unavailable. List capture disables the optional translation lookup that can fail an entire page. Posts encountered only as pins appear in the optional `pinnedPostIds` array. Keep the content and exclude those IDs from chronological progress. A post that also appears as an ordinary entry on the same page remains chronological.
+
+With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when the client count is available. This counts transport attempts on that client, including lookups and retries. Separate query-ID cache refreshes and process startup failures may be unmeasured.
 
 | `pageOutcome` | Meaning |
 | --- | --- |
@@ -306,9 +311,13 @@ Capture mode always prints one JSON object and reads one **whole** upstream time
 | `stalled` | The upstream bottom cursor repeated the requested cursor. The repeated value is preserved for diagnosis. Never certify completion. |
 | `invalid` | Missing, unrecognized, conflicting or incomplete page; or request failure. Never certify completion or checkpoint past this page. |
 
-The envelope is `{ tweets, nextCursor, pageOutcome }`. Invalid results exit nonzero and also print a redacted `error` and `errorCode`: `rate_limit`, `auth`, `access_denied`, `unavailable` or `upstream`. Stalled and parser-invalid results include a bounded `pageDiagnostic` of reasons and counts, without upstream body text. A stalled result exits zero because the response was readable, but its status must not be interpreted as successful completion. Preserve any observed posts separately from a confirmed cursor checkpoint. Only a proven terminal complete bookmark or Likes scan may reconcile removals.
+The envelope is `{ tweets, nextCursor, pageOutcome }`. Invalid results exit nonzero and also print a redacted `error` and `errorCode` drawn from `rate_limit`, `verification_required`, `auth`, `access_denied`, `unavailable` or `upstream`. An explicit verification challenge must stop unattended collection until the account owner verifies access. A generic error cannot establish that a challenge occurred. Stalled and parser-invalid results include a bounded `pageDiagnostic` of reasons and counts, without upstream body text. A stalled result exits zero because the response was readable, but its status must not be interpreted as successful completion. Preserve any observed posts separately from a confirmed cursor checkpoint. Only a proven terminal complete bookmark or Likes scan may reconcile removals.
 
-Likes captures additionally include `owner: { id, handle }` on every valid page and every parser-invalid page that retains trusted membership observations. This identity comes from authenticated account endpoints, not public profile lookup. Ambiguous/invalid sessions fail closed; an optional expected `--owner-handle` (or `BIRD_OWNER_HANDLE`) must match the authenticated handle before any Likes request. `--capture-page` takes precedence over `--all` and `--max-pages`. Persist and compare the stable owner ID on each page before accepting Likes membership or resuming reconciliation. A recognized Likes timeline entry can identify a post without returning its content; these IDs appear in `unavailablePostIds` (and are not fabricated into `tweets`). Treat those IDs as positive membership observations, including when no readable tweets appear on a page. Unknown entry shapes and conflicting IDs remain invalid; parser-invalid observations never authorize cursor advancement or removal reconciliation.
+Each Likes, Bookmarks or bookmark folder capture verifies the signed-in account before reading its page. Bird includes `owner: { id, handle }` on every valid page and every parser-invalid page with trusted membership observations. Compare the stable owner ID with the expected account before accepting membership or resuming a scan. Ambiguous identity stops the read. Likes also accepts an optional expected `--owner-handle` (or `BIRD_OWNER_HANDLE`).
+
+Membership captures require X’s explicit bottom termination instruction to return `pageOutcome: "terminal"` with `terminalEvidence: "bottom"`. Require both fields and one consistent verified owner throughout the scan before reconciling removals. If a page contains posts but lacks both a bottom cursor and termination, Bird returns `invalid` with `pageDiagnostic.reason: "no_terminal_evidence"` and retains the observed posts.
+
+A recognized Likes timeline entry can identify a post without returning its content; these IDs appear in `unavailablePostIds` (and are not fabricated into `tweets`). Treat those IDs as positive membership observations, including when no readable tweets appear on a page. Unknown entry shapes and conflicting IDs remain invalid; parser-invalid observations never authorize cursor advancement or removal reconciliation.
 
 `bird whoami --json` returns `{ id, handle, name }` from the authenticated endpoints. It exits nonzero with a redacted `{ error, errorCode }` if the account cannot be determined.
 

@@ -7,7 +7,8 @@
     "instructionCount": 1,
     "entryCount": 2,
     "unknownEntryCount": 1,
-    "bottomCursorCount": 1
+    "bottomCursorCount": 1,
+    "rejectedRecordCount": 1
   },
   "error": "Unrecognized, incomplete or conflicting timeline instructions",
   "errorCode": "upstream"

@@ -172,6 +172,8 @@ export function buildBookmarksFeatures(): Record<string, boolean> {
   return applyFeatureOverrides('bookmarks', {
     ...buildTimelineFeatures(),
     graphql_timeline_v2_bookmark_timeline: true,
+    // X can fail an otherwise complete bookmark page while resolving this optional field.
+    graphql_is_translatable_rweb_tweet_is_translatable_enabled: false,
   });
 }
 
@@ -179,7 +181,7 @@ export function buildLikesFeatures(): Record<string, boolean> {
   return applyFeatureOverrides('likes', buildTimelineFeatures());
 }
 
-export function buildListsFeatures(): Record<string, boolean> {
+export function buildListsFeatures(captureTimeline = false): Record<string, boolean> {
   return applyFeatureOverrides('lists', {
     rweb_video_screen_enabled: true,
     profile_label_improvements_pcf_label_in_post_enabled: true,
@@ -201,7 +203,9 @@ export function buildListsFeatures(): Record<string, boolean> {
     responsive_web_grok_share_attachment_enabled: true,
     articles_preview_enabled: true,
     responsive_web_edit_tweet_api_enabled: true,
-    graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+    // X can reject an entire otherwise readable List page while resolving
+    // this optional field. Capture does not request translated text.
+    graphql_is_translatable_rweb_tweet_is_translatable_enabled: !captureTimeline,
     view_counts_everywhere_api_enabled: true,
     longform_notetweets_consumption_enabled: true,
     responsive_web_twitter_article_tweet_consumption_enabled: true,

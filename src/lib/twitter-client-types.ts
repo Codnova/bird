@@ -297,9 +297,17 @@ export interface GetTweetResult {
   success: boolean;
   tweet?: TweetData;
   error?: string;
+  errorCode?: ErrorCode;
 }
 
-export type ErrorCode = 'rate_limit' | 'auth' | 'access_denied' | 'unavailable' | 'upstream';
+export type ErrorCode =
+  | 'rate_limit'
+  | 'verification_required'
+  | 'auth'
+  | 'access_denied'
+  | 'unavailable'
+  | 'identity_conflict'
+  | 'upstream';
 export type PageOutcome = 'terminal' | 'continuation' | 'stalled' | 'invalid';
 export type PageDiagnostic = {
   reason:
@@ -307,13 +315,23 @@ export type PageDiagnostic = {
     | 'empty_instructions'
     | 'malformed_instructions'
     | 'no_terminal_evidence'
+    | 'no_direct_membership_evidence'
     | 'conflicting_cursors'
+    | 'conflicting_identity'
+    | 'optional_field_error'
     | 'repeated_cursor';
   instructionCount: number;
   entryCount: number;
   unknownEntryCount: number;
   bottomCursorCount: number;
+  rejectedRecordCount?: number;
 };
+
+export interface MembershipEntry {
+  entryId: string;
+  postId: string;
+  role: 'direct' | 'unavailable';
+}
 
 export type SearchResult = (
   | {
@@ -331,11 +349,19 @@ export type SearchResult = (
     }
 ) & {
   pageOutcome?: PageOutcome;
+  /** Only an explicit bottom attests that the provider ended the timeline. */
+  terminalEvidence?: 'bottom' | 'inferred';
   errorCode?: ErrorCode;
   pageDiagnostic?: PageDiagnostic;
   owner?: { id: string; handle: string };
+  /** Direct chronological entries on an authenticated membership timeline. */
+  membershipEntries?: MembershipEntry[];
+  /** Related posts carried in module, pin or wrapped entries on a membership page. */
+  contextTweets?: TweetData[];
   /** IDs of explicit owner Likes entries whose post content is unavailable. */
   unavailablePostIds?: string[];
+  /** Posts encountered only as pins, never in chronological entries on this page. */
+  pinnedPostIds?: string[];
 };
 
 export interface CurrentUserResult {

@@ -14,7 +14,9 @@ import {
   resolveOutputConfigFromCommander,
   statusPrefix,
 } from '../lib/output.js';
-import type { TweetData } from '../lib/twitter-client.js';
+import type { SearchResult, TweetData } from '../lib/twitter-client.js';
+
+type PrintableTweets = Pick<SearchResult, 'tweets' | 'nextCursor' | 'pageOutcome'>;
 
 export type BirdConfig = {
   chromeProfile?: string;
@@ -53,10 +55,7 @@ export type CliContext = {
   loadMedia: (opts: { media: string[]; alts: string[] }) => MediaSpec[];
   printTweets: (tweets: TweetData[], opts?: { json?: boolean; emptyMessage?: string; showSeparator?: boolean }) => void;
   printTweetsResult: (
-    result: {
-      tweets?: TweetData[];
-      nextCursor?: string;
-    },
+    result: PrintableTweets,
     opts: {
       json: boolean;
       usePagination: boolean;
@@ -405,12 +404,13 @@ export function createCliContext(normalizedArgs: string[], env: NodeJS.ProcessEn
   }
 
   function printTweetsResult(
-    result: { tweets?: TweetData[]; nextCursor?: string },
+    result: PrintableTweets,
     opts: { json: boolean; usePagination: boolean; emptyMessage: string },
   ) {
     const tweets = result.tweets ?? [];
     if (opts.json && opts.usePagination) {
-      console.log(JSON.stringify({ tweets, nextCursor: result.nextCursor ?? null }, null, 2));
+      const pageOutcome = result.pageOutcome === 'stalled' ? 'stalled' : undefined;
+      console.log(JSON.stringify({ tweets, nextCursor: result.nextCursor ?? null, pageOutcome }, null, 2));
       return;
     }
     printTweets(tweets, { json: opts.json, emptyMessage: opts.emptyMessage });
