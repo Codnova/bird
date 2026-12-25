@@ -141,7 +141,11 @@ export async function readHttpFailure(response: Response) {
   const graphQLError = errors.length ? readErrorCode(errors) : undefined;
   const errorCode =
     graphQLError && (category === 'upstream' || graphQLError === 'verification_required') ? graphQLError : category;
+  // An expired page token cannot be repaired by refreshing operation IDs.
+  // Some provider responses use a 404 or include a generic validation error.
+  const rejectedCursor = body.includes('Variable "$cursor"') || CURSOR_REJECTED.test(body);
   const compatibilityFailure =
+    !rejectedCursor &&
     errorCode === 'upstream' &&
     (isQueryCompatibilityError(errors) ||
       errors.some(
@@ -149,10 +153,10 @@ export async function readHttpFailure(response: Response) {
       ));
   let error = `HTTP ${status}`;
   if (errorCode === 'upstream') {
-    if (body.includes('Variable "$count"')) {
-      error += ': Variable "$count" rejected';
-    } else if (body.includes('Variable "$cursor"') || CURSOR_REJECTED.test(body)) {
+    if (rejectedCursor) {
       error += ': Upstream rejected cursor';
+    } else if (body.includes('Variable "$count"')) {
+      error += ': Variable "$count" rejected';
     } else if (compatibilityFailure) {
       error += ': Query: Unspecified';
     }
@@ -161,7 +165,7 @@ export async function readHttpFailure(response: Response) {
     success: false as const,
     error,
     errorCode,
-    had404: status === 404 && errorCode === 'upstream',
+    had404: status === 404 && errorCode === 'upstream' && !rejectedCursor,
     compatibilityFailure,
   };
 }
@@ -195,7 +199,10 @@ export function requiredReadFailure(errors: ReadError[] | undefined) {
     success: false as const,
     error: errors.map((error) => error?.message).join(', '),
     errorCode,
-    had404: errorCode === 'upstream' && isQueryCompatibilityError(errors),
+    had404:
+      errorCode === 'upstream' &&
+      !errors.some((e) => CURSOR_REJECTED.test(e?.message ?? '')) &&
+      isQueryCompatibilityError(errors),
   };
 }
 
@@ -389,6 +396,20 @@ export function captureTimelinePage(
       return;
     }
     const bottomEntry = typeof item?.entryId === 'string' && item.entryId.startsWith('cursor-bottom');
+    // A pin cannot supply pagination evidence. Never silently skip a post
+    // attached to something claiming to be a cursor.
+    if (bottomEntry || content.cursorType !== undefined) {
+      if (
+        !pageEvidence ||
+        content.itemContent !== undefined ||
+        content.items !== undefined ||
+        content.item !== undefined ||
+        (content.cursorType !== undefined && content.cursorType !== 'Top' && content.cursorType !== 'Bottom')
+      ) {
+        invalidEntry();
+        return;
+      }
+    }
     if (content.cursorType === 'Bottom' || bottomEntry) {
       if (
         typeof content.value === 'string' &&
@@ -542,7 +563,7 @@ export function captureTimelinePage(
   const pinnedPostIds = [...pins].filter((id) => !chronological.has(id));
   const pageMetadata = {
     ...(unavailable.size > 0 ? { unavailablePostIds: [...unavailable] } : {}),
-    ...(timeline === 'account' && pinnedPostIds.length > 0 ? { pinnedPostIds } : {}),
+    ...(!membership && pinnedPostIds.length > 0 ? { pinnedPostIds } : {}),
     ...(membership ? { membershipEntries, contextTweets: [...contextTweets.values()] } : {}),
   };
   const diagnostic = (reason: PageDiagnostic['reason']): PageDiagnostic => ({
