@@ -2,6 +2,8 @@
 
 ## Unreleased — Codnova fork
 
+- Identify empty search pages with conflicting end signals so archive clients can verify the boundary independently. Keep the page invalid and withhold its cursors.
+
 - Preserve explicitly identified owner Likes memberships when X returns an empty post result, separately from readable tweets, and retain verified owner identity for trusted partial observations.
 
 - Resolve signed-in identity from the authenticated account list with fail-closed ambiguity handling; add `whoami --json`.

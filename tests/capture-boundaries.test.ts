@@ -21,6 +21,34 @@ const pin = (entry: unknown) => ({ type: 'TimelinePinEntry', entry });
 const parse = (...instructions: unknown[]) =>
   captureTimelinePage(instructions, undefined, { quoteDepth: 1, includeRaw: true });
 describe('collection boundaries', () => {
+  it('flags only empty search stops with one top and one bottom cursor and keeps them invalid', () => {
+    const top = { entryId: 'cursor-top-1', content: { cursorType: 'Top', value: 'secret-top' } };
+    const next = { entryId: 'cursor-bottom-1', content: { cursorType: 'Bottom', value: 'secret-next' } };
+    const instructions = [add(top, next), bottom];
+    const search = (input: unknown[], errors = false) =>
+      captureTimelinePage(input, 'previous', { quoteDepth: 1 }, 'search', errors);
+    const result = search(instructions);
+    expect(result).toMatchObject({
+      success: false,
+      pageOutcome: 'invalid',
+      tweets: [],
+      pageDiagnostic: { reason: 'conflicting_cursors', emptySearchBoundary: true },
+    });
+    expect(JSON.stringify(result)).not.toContain('secret-');
+    for (const invalid of [
+      parse(...instructions),
+      search(instructions, true),
+      search([add(next, next), bottom]),
+      search([add(top, next, post('10')), bottom]),
+      search([add(top, next, {}), bottom]),
+      search([add(top, next, { content: { cursorType: 'Bottom', value: 'other' } }), bottom]),
+      captureTimelinePage(instructions, 'previous', { quoteDepth: 1 }, 'bookmarks'),
+      captureTimelinePage(instructions, 'previous', { quoteDepth: 1 }, 'likes'),
+    ]) {
+      expect(invalid.pageOutcome).toBe('invalid');
+      expect(invalid.pageDiagnostic?.emptySearchBoundary).toBeUndefined();
+    }
+  });
   it('separates pinned context from chronological search and List rows', () => {
     expect(parse(pin(post('10')), add(post('11')), bottom)).toMatchObject({
       pinnedPostIds: ['10'],

@@ -324,6 +324,8 @@ export type PageDiagnostic = {
   entryCount: number;
   unknownEntryCount: number;
   bottomCursorCount: number;
+  /** Empty search with an explicit stop and a cursor. Requires independent verification. */
+  emptySearchBoundary?: true;
   rejectedRecordCount?: number;
 };
 

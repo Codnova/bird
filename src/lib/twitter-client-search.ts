@@ -206,7 +206,7 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
                   data.data?.search_by_raw_query?.search_timeline?.timeline?.instructions,
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
-                  undefined,
+                  'search',
                   Boolean(data.errors?.length),
                 );
                 return {

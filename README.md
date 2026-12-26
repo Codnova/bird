@@ -302,6 +302,8 @@ Capture mode always prints one JSON object and reads one **whole** upstream time
 
 For a known account, `user-tweets HANDLE --capture-page --user-id ID` uses the numeric ID as the authority and skips the handle lookup. A different ID in the returned timeline stops capture. An explicit `UserUnavailable` result is reported as unavailable. List capture disables the optional translation lookup that can fail an entire page. On account, List and search pages, posts encountered only as pins appear in the optional `pinnedPostIds` array. Keep the content and exclude those IDs from chronological progress. A post that also appears as an ordinary entry on the same page remains chronological.
 
+Search can return an explicit bottom stop alongside a bottom cursor. For a clean, empty pair of top and bottom cursor entries, Bird reports `pageDiagnostic.emptySearchBoundary: true` alongside `conflicting_cursors`. The page stays invalid. An archive can use this hint to start a separate, narrower search with known overlap. No cursor from the conflicting page is usable.
+
 With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when the client count is available. This counts transport attempts on that client, including lookups and retries. Separate query-ID cache refreshes and process startup failures may be unmeasured.
 
 | `pageOutcome` | Meaning |

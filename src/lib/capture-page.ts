@@ -309,7 +309,7 @@ export function captureTimelinePage(
   instructions: unknown,
   requestCursor: string | undefined,
   options: ParseTweetsOptions,
-  timeline?: 'likes' | 'bookmarks' | 'account',
+  timeline?: 'likes' | 'bookmarks' | 'account' | 'search',
   optionalErrors = false,
 ): SearchResult {
   if (!Array.isArray(instructions) || instructions.length === 0) {
@@ -346,6 +346,7 @@ export function captureTimelinePage(
   let unknownEntryCount = 0;
   let rejectedRecordCount = 0;
   let terminateBottom = false;
+  let topCount = 0;
   const visitTweetItem = (value: unknown, role: 'direct' | 'context' | 'pin', expectedId?: string): boolean => {
     const item = record(value);
     const result = record(record(item?.tweet_results)?.result);
@@ -423,6 +424,7 @@ export function captureTimelinePage(
       return;
     }
     if (content.cursorType === 'Top' && typeof content.value === 'string' && content.value.length > 0) {
+      topCount++;
       return;
     }
     if (content.itemContent !== undefined) {
@@ -572,6 +574,19 @@ export function captureTimelinePage(
     entryCount: Math.min(entryCount, 10_000),
     unknownEntryCount: Math.min(unknownEntryCount, 10_000),
     bottomCursorCount: Math.min(bottoms.size, 10_000),
+    // Keep this invalid. Only an independent author/date query can resolve
+    // the contradiction. Do not return either opaque cursor to the caller.
+    ...(timeline === 'search' &&
+    reason === 'conflicting_cursors' &&
+    !optionalErrors &&
+    !rejectedRecordCount &&
+    terminateBottom &&
+    topCount === 1 &&
+    bottoms.size === 1 &&
+    entryCount === 2 &&
+    !candidates.length
+      ? { emptySearchBoundary: true as const }
+      : {}),
     ...(rejectedRecordCount ? { rejectedRecordCount: Math.min(rejectedRecordCount, 10_000) } : {}),
   });
   if (
