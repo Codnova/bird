@@ -9,7 +9,32 @@ import { registerListsCommand } from '../src/commands/lists.js';
 import { registerSearchCommands } from '../src/commands/search.js';
 import { registerUserTweetsCommand } from '../src/commands/user-tweets.js';
 import { registerUserCommands } from '../src/commands/users.js';
+import { runtimeQueryIds } from '../src/lib/runtime-query-ids.js';
 import { validCookies } from './twitter-client-fixtures.js';
+
+function withCachedAlternatives() {
+  // Exercise a genuinely different candidate even on operations with only one shipped ID.
+  vi.spyOn(runtimeQueryIds, 'getSnapshotInfo').mockResolvedValue({
+    cachePath: 'fixture',
+    ageMs: 0,
+    isFresh: true,
+    snapshot: {
+      fetchedAt: new Date().toISOString(),
+      ttlMs: 60000,
+      ids: Object.fromEntries(
+        [
+          'UserTweets',
+          'ListLatestTweetsTimeline',
+          'SearchTimeline',
+          'Likes',
+          'Bookmarks',
+          'BookmarkFolderTimeline',
+        ].map((op) => [op, 'fixture_secondary']),
+      ),
+      discovery: { pages: [], bundles: [] },
+    },
+  });
+}
 
 const ctx = {
   resolveTimeoutFromOptions: () => undefined,
@@ -249,7 +274,9 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
     expect(process.exitCode).toBe(membership ? 1 : undefined);
   });
 
-  it('refreshes and retries only a compatibility failure', async () => {
+  it('tries another ID on a compatibility failure, without repeating the failed ID', async () => {
+    withCachedAlternatives();
+    const attempted = new Set<string>();
     let timelineCalls = 0;
     const upstream = vi.fn(async (url: string) => {
       if (url.includes('account/multi/list.json')) {
@@ -258,6 +285,7 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
       if (url.includes('/UserByScreenName?')) {
         return Response.json({ data: profile });
       }
+      attempted.add(new URL(url).pathname);
       if (++timelineCalls === 1) {
         return Response.json({ errors: [{ message: 'Query: Unspecified' }] });
       }
@@ -269,6 +297,7 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
     await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json']);
     expect(JSON.parse(stdout.mock.calls[0][0] as string)).toMatchObject({ pageOutcome: 'terminal' });
     expect(timelineCalls).toBe(2);
+    expect(attempted.size).toBe(2);
   });
 
   it('stops on an explicit account challenge without leaking the message or retrying the query', async () => {
@@ -342,6 +371,7 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
   });
 
   it('does not allow an earlier 404 to mask a later GraphQL rate limit', async () => {
+    withCachedAlternatives();
     let timelineCalls = 0;
     const upstream = vi.fn(async (url: string) => {
       if (url.includes('account/multi/list.json')) {
@@ -350,7 +380,7 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
       if (url.includes('/UserByScreenName?')) {
         return Response.json({ data: profile });
       }
-      if (++timelineCalls === 1 && name !== 'list-timeline' && name !== 'user-tweets') {
+      if (++timelineCalls === 1) {
         return new Response('404', { status: 404 });
       }
       return Response.json({ errors: [{ code: 88, message: 'opaque' }], data: wrap([terminal]) });
@@ -363,7 +393,7 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
       pageOutcome: 'invalid',
       errorCode: 'rate_limit',
     });
-    expect(timelineCalls).toBe(name === 'list-timeline' || name === 'user-tweets' ? 1 : 2);
+    expect(timelineCalls).toBe(2);
   });
 
   it('retains validated records alongside an optional annotation failure', async () => {

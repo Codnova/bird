@@ -295,7 +295,12 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
           process.exit(1);
         }
 
-        const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+        const client = new TwitterClient({
+          cookies,
+          timeoutMs,
+          quoteDepth,
+          ...(capturePage ? { captureMode: true } : {}),
+        });
         const includeRaw = cmdOpts.jsonFull ?? false;
         const ownerHandle = cmdOpts.ownerHandle ?? process.env.BIRD_OWNER_HANDLE;
         const timelineOptions = { includeRaw, ownerHandle };

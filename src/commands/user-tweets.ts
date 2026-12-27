@@ -116,7 +116,12 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           process.exit(1);
         }
 
-        const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+        const client = new TwitterClient({
+          cookies,
+          timeoutMs,
+          quoteDepth,
+          ...(capturePage ? { captureMode: true } : {}),
+        });
 
         const userLookup = cmdOpts.userId
           ? { success: true as const, userId: cmdOpts.userId, username, name: undefined }

@@ -304,7 +304,9 @@ For a known account, `user-tweets HANDLE --capture-page --user-id ID` uses the n
 
 Search can return an explicit bottom stop alongside a bottom cursor. For a clean, empty pair of top and bottom cursor entries, Bird reports `pageDiagnostic.emptySearchBoundary: true` alongside `conflicting_cursors`. The page stays invalid. An archive can use this hint to start a separate, narrower search with known overlap. No cursor from the conflicting page is usable.
 
-With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when the client count is available. This counts transport attempts on that client, including lookups and retries. Separate query-ID cache refreshes and process startup failures may be unmeasured.
+With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when available. It counts actual fetch starts, including owner checks, handle lookups, compatibility attempts and automatic operation discovery. An interrupted process may exit without reporting its count.
+
+Single-page capture commands and metered profile and post lookups share one command deadline and a ceiling of eight fetches. `BIRD_CAPTURE_ATTEMPTS` can lower the ceiling to any integer from one through eight. A private collection still requires a verified owner before the timeline request. The capture timeout covers response bodies and discovery, defaults to 20 seconds and is capped at 45 seconds to leave time for the final JSON response. Capture requests do not silently follow redirects. X verification and login redirects stop the read.
 
 | `pageOutcome` | Meaning |
 | --- | --- |
@@ -385,12 +387,9 @@ it can refresh that mapping by scraping X’s public web client bundles and cach
 Runtime cache:
 - Default path: `~/.config/bird/query-ids-cache.json`
 - Override path: `BIRD_QUERY_IDS_CACHE=/path/to/file.json`
-- TTL: 24h (stale cache is still used, but marked “not fresh”)
+- The default freshness period is 24 hours. Capture reads track the last update for each operation independently.
 
-Auto-recovery:
-- On GraphQL `404` (query ID invalid), `bird` forces a refresh once and retries.
-- For `TweetDetail`/`SearchTimeline`, `bird` also rotates through a small set of known fallback IDs to reduce
-  breakage while refreshing.
+For archive capture, Bird tries a fresh cached ID, the shipped ID and distinct fallback choices. A stale cached ID is tried after the shipped mapping. A successful fallback is saved atomically. If an operation has changed, a limited discovery pass may supply a new candidate. Per-operation markers next to the cache limit automatic discovery to once every 15 minutes, including failed attempts. Discovery stops on a throttle, challenge or authentication error. Other CLI commands retain their normal pagination and retry behavior.
 
 Refresh on demand:
 

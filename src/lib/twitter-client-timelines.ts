@@ -79,18 +79,15 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
     }
 
     private async getBookmarksQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('Bookmarks');
-      return Array.from(new Set([primary, 'RV1g3b8n_SGOHwkqKYSCFw', 'tmd4ifV8RHltzn8ymGg1aw']));
+      return this.readQueryIds('Bookmarks', ['RV1g3b8n_SGOHwkqKYSCFw', 'tmd4ifV8RHltzn8ymGg1aw']);
     }
 
     private async getBookmarkFolderQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('BookmarkFolderTimeline');
-      return Array.from(new Set([primary, 'KJIQpsvxrTfRIlbaRIySHQ']));
+      return this.readQueryIds('BookmarkFolderTimeline', ['KJIQpsvxrTfRIlbaRIySHQ']);
     }
 
     private async getLikesQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('Likes');
-      return Array.from(new Set([primary, 'JR2gceKucIKcVNB_9JkhsA']));
+      return this.readQueryIds('Likes', ['JR2gceKucIKcVNB_9JkhsA']);
     }
 
     /**
@@ -242,7 +239,12 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
             };
 
             const instructions = data.data?.user?.result?.timeline?.timeline?.instructions;
-            const failure = options.capturePage && requiredReadFailure(data.errors);
+            const failure = options.capturePage ? requiredReadFailure(data.errors) : undefined;
+            if (failure?.had404 && this.captureTransport) {
+              had404 = true;
+              lastError = failure.error;
+              continue;
+            }
             if (failure) {
               return failure;
             }
@@ -264,8 +266,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                   includeRaw,
                 },
                 'likes',
-                Boolean(data.errors?.length),
+                data.errors,
               );
+              if (captureResult.success) {
+                await this.captureTransport?.remember('Likes', queryId);
+              }
               return {
                 success: true as const,
                 tweets: captureResult.tweets ?? [],
@@ -305,7 +310,10 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('Likes');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
@@ -483,6 +491,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
             const instructions = data.data?.bookmark_timeline_v2?.timeline?.instructions;
             if (options.capturePage) {
               const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
               if (failure) {
                 return failure;
               }
@@ -491,8 +504,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                 pageCursor,
                 { quoteDepth: this.quoteDepth, includeRaw },
                 'bookmarks',
-                Boolean(data.errors?.length),
+                data.errors,
               );
+              if (captureResult.success) {
+                await this.captureTransport?.remember('Bookmarks', queryId);
+              }
               return {
                 success: true as const,
                 tweets: captureResult.tweets ?? [],
@@ -537,7 +553,10 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('Bookmarks');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
@@ -708,6 +727,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
               const instructions = data.data?.bookmark_collection_timeline?.timeline?.instructions;
               if (options.capturePage) {
                 const failure = requiredReadFailure(data.errors);
+                if (failure?.had404 && this.captureTransport) {
+                  had404 = true;
+                  lastError = failure.error;
+                  continue;
+                }
                 if (failure) {
                   return failure;
                 }
@@ -716,8 +740,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
                   'bookmarks',
-                  Boolean(data.errors?.length),
+                  data.errors,
                 );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('BookmarkFolderTimeline', queryId);
+                }
                 return {
                   success: true as const,
                   tweets: captureResult.tweets ?? [],
@@ -778,7 +805,10 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('BookmarkFolderTimeline');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;

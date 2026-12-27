@@ -278,7 +278,11 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
             });
 
             if (response.status !== 404) {
-              return parseResponse(response);
+              const parsed = await parseResponse(response);
+              if (parsed.success && parsed.data && this.captureTransport && verifiedFocalTweet(parsed.data, tweetId)) {
+                await this.captureTransport.remember('TweetDetail', queryId);
+              }
+              return parsed;
             }
             if (captureRead) {
               const failure = await readHttpFailure(response);
@@ -288,6 +292,11 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
             }
 
             had404 = true;
+            // One alternate method for the preferred ID, then distinct GETs.
+            // Leave room for a metered refresh if the web operation rotated.
+            if (this.captureTransport && queryId !== queryIds[0]) {
+              continue;
+            }
 
             const postResponse = await this.fetchWithTimeout(`${TWITTER_API_BASE}/${queryId}/TweetDetail`, {
               method: 'POST',
@@ -296,7 +305,11 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
             });
 
             if (postResponse.status !== 404) {
-              return parseResponse(postResponse);
+              const parsed = await parseResponse(postResponse);
+              if (parsed.success && parsed.data && this.captureTransport && verifiedFocalTweet(parsed.data, tweetId)) {
+                await this.captureTransport.remember('TweetDetail', queryId);
+              }
+              return parsed;
             }
             if (captureRead) {
               const failure = await readHttpFailure(postResponse);
@@ -317,7 +330,10 @@ export function withTweetDetails<TBase extends AbstractConstructor<TwitterClient
         }
 
         if (had404 && (!captureRead || !('errorCode' in firstAttempt) || !firstAttempt.errorCode)) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('TweetDetail');
+          if (failure) {
+            return failure;
+          }
           return await tryOnce();
         }
 

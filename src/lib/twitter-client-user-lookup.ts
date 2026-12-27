@@ -34,7 +34,10 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
 
     private async getUserByScreenNameGraphQL(screenName: string): Promise<UserLookupResult> {
       // UserByScreenName query IDs observed from web client
-      const queryIds = ['xc8f1g7BYqr6VTzTbvNlGw', 'qW5u-DAuXpMEG0zA1F7UGQ', 'sLVLhk0bGj3MVFEKTdax1w'];
+      const queryIds = await this.readQueryIds('UserByScreenName', [
+        'qW5u-DAuXpMEG0zA1F7UGQ',
+        'sLVLhk0bGj3MVFEKTdax1w',
+      ]);
 
       const variables = {
         screen_name: screenName,
@@ -139,6 +142,7 @@ export function withUserLookup<TBase extends AbstractConstructor<TwitterClientBa
             normalizeHandle(username) &&
             (userResult?.legacy?.id_str === undefined || userResult.legacy.id_str === userId)
           ) {
+            await this.captureTransport?.remember('UserByScreenName', queryId);
             return {
               success: true,
               userId,

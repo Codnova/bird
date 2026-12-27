@@ -43,9 +43,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
     }
 
     private async getUserTweetsQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('UserTweets');
-      // Fallback query ID observed from web client
-      return Array.from(new Set([primary, 'Wms1GvIiHXAPBaCr9KblaA']));
+      return this.readQueryIds('UserTweets', ['Wms1GvIiHXAPBaCr9KblaA']);
     }
 
     /**
@@ -207,6 +205,11 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
 
             if (options.capturePage) {
               const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
               if (failure) {
                 return failure;
               } else {
@@ -232,8 +235,11 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
                   'account',
-                  Boolean(data.errors?.length),
+                  data.errors,
                 );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('UserTweets', queryId);
+                }
                 return {
                   success: true as const,
                   tweets: captureResult.tweets ?? [],
@@ -278,7 +284,10 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('UserTweets');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;

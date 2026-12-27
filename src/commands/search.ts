@@ -72,7 +72,12 @@ export function registerSearchCommands(program: Command, ctx: CliContext): void 
           process.exit(1);
         }
 
-        const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+        const client = new TwitterClient({
+          cookies,
+          timeoutMs,
+          quoteDepth,
+          ...(capturePage ? { captureMode: true } : {}),
+        });
         const includeRaw = cmdOpts.jsonFull ?? false;
         const searchOptions = { includeRaw };
         const paginationOptions = { includeRaw, maxPages, cursor: pagination.cursor };

@@ -142,7 +142,12 @@ export function registerListsCommand(program: Command, ctx: CliContext): void {
           process.exit(1);
         }
 
-        const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+        const client = new TwitterClient({
+          cookies,
+          timeoutMs,
+          quoteDepth,
+          ...(capturePage ? { captureMode: true } : {}),
+        });
         const includeRaw = cmdOpts.jsonFull ?? false;
         const timelineOptions = { includeRaw };
         const paginationOptions = { includeRaw, maxPages: pagination.maxPages, cursor: pagination.cursor };

@@ -23,7 +23,11 @@ export function registerProfileCommand(program: Command, ctx: CliContext): void 
         fail('Missing required credentials', 'auth');
         return;
       }
-      const client = new TwitterClient({ cookies, timeoutMs: ctx.resolveTimeoutFromOptions(opts) });
+      const client = new TwitterClient({
+        cookies,
+        timeoutMs: ctx.resolveTimeoutFromOptions(opts),
+        ...(process.env.BIRD_CAPTURE_METRICS === '1' ? { captureMode: true } : {}),
+      });
       const result = await client.getUserIdByUsername(handle);
       if (!result.success || !result.userId) {
         fail(result.error ?? 'Profile unavailable', result.errorCode, client);

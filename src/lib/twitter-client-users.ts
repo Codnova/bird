@@ -201,6 +201,9 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
             if (failure.errorCode !== 'upstream') {
               return { success: false, error: failure.error, errorCode: failure.errorCode };
             }
+            if (this.captureTransport && response.status >= 500) {
+              return failure;
+            }
             lastError = `HTTP ${response.status}`;
             continue;
           }
@@ -253,6 +256,9 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
           lastError = 'Could not determine current user from response';
         } catch {
           lastError = 'Could not determine current user from response';
+          if (this.captureTransport) {
+            return { success: false, error: lastError, errorCode: 'upstream' };
+          }
         }
       }
       return { success: false, error: lastError ?? 'Unknown error fetching current user', errorCode: 'upstream' };

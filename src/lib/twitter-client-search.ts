@@ -121,7 +121,9 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               const failure = await readHttpFailure(response);
               if (!failure.had404) {
                 const retry = failure.compatibilityFailure && [400, 422].includes(response.status);
-                return { ...failure, had404: retry };
+                if (!retry || !this.captureTransport) {
+                  return { ...failure, had404: retry };
+                }
               }
               had404 = true;
               lastError = `HTTP ${response.status}`;
@@ -200,6 +202,11 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
 
             if (options.capturePage) {
               const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
               if (failure) {
                 return failure;
               } else {
@@ -208,8 +215,11 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
                   'search',
-                  Boolean(data.errors?.length),
+                  data.errors,
                 );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('SearchTimeline', queryId);
+                }
                 return {
                   success: true as const,
                   tweets: captureResult.tweets ?? [],
@@ -253,7 +263,10 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('SearchTimeline');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;

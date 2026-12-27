@@ -124,10 +124,8 @@ export function readErrorCode(errors: ReadError[]): ErrorCode {
   if (has('220', 'FORBIDDEN')) {
     return 'access_denied';
   }
-  if (has('50', '63')) {
-    return 'unavailable';
-  }
-  return classifyReadError(errors.map((error) => error?.message).join(', '));
+  const category = classifyReadError(errors.map((error) => error?.message).join(', '));
+  return category === 'upstream' && has('50', '63') ? 'unavailable' : category;
 }
 
 const ERROR_BODY_BYTES = 8 * 1024;
@@ -171,8 +169,11 @@ export async function readHttpFailure(response: Response) {
   } catch {
     // Some provider failures are plain text, HTML or truncated at the read bound.
   }
-  const category = classifyReadError(body, status);
-  const graphQLError = errors.length ? readErrorCode(errors) : undefined;
+  const required = errors.filter((error) => !isEmbeddedAuthorError(error));
+  const embeddedFailure = required.length < errors.length;
+  const bodyCategory = classifyReadError(body, status);
+  const category = embeddedFailure && bodyCategory === 'unavailable' ? 'upstream' : bodyCategory;
+  const graphQLError = required.length ? readErrorCode(required) : undefined;
   const errorCode =
     graphQLError && (category === 'upstream' || graphQLError === 'verification_required') ? graphQLError : category;
   // An expired page token cannot be repaired by refreshing operation IDs.
@@ -199,9 +200,68 @@ export async function readHttpFailure(response: Response) {
     success: false as const,
     error,
     errorCode,
-    had404: status === 404 && errorCode === 'upstream' && !rejectedCursor,
+    had404: status === 404 && errorCode === 'upstream' && !rejectedCursor && !embeddedFailure,
     compatibilityFailure,
   };
+}
+
+// A lookup of a quoted/reposted author is not a lookup of the requested
+// account. Require an explicit post path and the linked author's own result.
+// Any session error or ambiguous target must still take precedence.
+function isEmbeddedAuthorError(error: ReadError): boolean {
+  const path = error?.path;
+  if (!Array.isArray(path) || readErrorCode([error]) !== 'unavailable') {
+    return false;
+  }
+  const post = path.indexOf('tweet_results');
+  const embedded = path.findIndex(
+    (key, i) => i > post + 1 && (key === 'quoted_status_result' || key === 'retweeted_status_result'),
+  );
+  const author = path.lastIndexOf('core');
+  return (
+    post >= 0 &&
+    path[post + 1] === 'result' &&
+    embedded > post &&
+    path[embedded + 1] === 'result' &&
+    author > embedded + 1 &&
+    path[author + 1] === 'user_results' &&
+    (path.length === author + 2 || (path[author + 2] === 'result' && path.length === author + 3))
+  );
+}
+
+// Only relax the missing-author check on the exact linked post X identified.
+// The outer tweet and every other linked identity still need to validate.
+function unavailableLinkedPosts(instructions: unknown[], errors: ReadError[]) {
+  const unavailable = new WeakSet<object>();
+  for (const error of errors) {
+    const path = error?.path;
+    if (!path || !isEmbeddedAuthorError(error)) {
+      continue;
+    }
+    const start = path.indexOf('instructions');
+    if (start < 0) {
+      continue;
+    }
+    let node: unknown = instructions;
+    for (const key of path.slice(start + 1, path.lastIndexOf('core'))) {
+      if (
+        !node ||
+        typeof node !== 'object' ||
+        (typeof key !== 'string' && typeof key !== 'number') ||
+        !Object.hasOwn(node, key)
+      ) {
+        node = undefined;
+        break;
+      }
+      node = (node as Record<string, unknown>)[String(key)];
+    }
+    const linked = record(node);
+    const user = record(record(linked?.core)?.user_results)?.result;
+    if (linked && (user == null || (record(user)?.__typename === 'UserUnavailable' && !record(user)?.rest_id))) {
+      unavailable.add(linked);
+    }
+  }
+  return unavailable;
 }
 
 /** Optional annotation errors cannot attest coverage, but leave independent post data intact. */
@@ -225,19 +285,25 @@ export function onlyOptionalReadErrors(errors: ReadError[]): boolean {
 }
 
 export function requiredReadFailure(errors: ReadError[] | undefined) {
-  if (!errors?.length || onlyOptionalReadErrors(errors)) {
+  if (!errors?.length) {
     return undefined;
   }
-  const errorCode = readErrorCode(errors);
+  // The caller still passes the original errors to captureTimelinePage,
+  // so intact posts can be saved without granting a cursor or terminal proof.
+  const required = errors.filter((error) => !isEmbeddedAuthorError(error));
+  if (!required.length || onlyOptionalReadErrors(required)) {
+    return undefined;
+  }
+  const errorCode = readErrorCode(required);
   return {
     success: false as const,
-    error: errors.map((error) => error?.message).join(', '),
+    error: required.map((error) => error?.message).join(', '),
     graphqlFailure: true as const,
     errorCode,
     had404:
       errorCode === 'upstream' &&
-      !errors.some((e) => CURSOR_REJECTED.test(e?.message ?? '')) &&
-      isQueryCompatibilityError(errors),
+      !required.some((e) => CURSOR_REJECTED.test(e?.message ?? '')) &&
+      isQueryCompatibilityError(required),
   };
 }
 
@@ -258,8 +324,19 @@ export function captureReadFailure(page: {
 }
 
 const TWEET_ENTRY_ID = /^tweet-([1-9]\d{0,19})$/;
+const MODULE_POST_ID = /(?:^|-)tweet-([1-9]\d{0,19})$/;
 const FOLLOW_SUGGESTIONS_ID = /^who-to-follow-\d+$/;
 const STABLE_ID = /^[1-9]\d{0,29}$/;
+type EntryRole = 'direct' | 'context' | 'pin' | 'thread';
+
+function promoted(entry: Record<string, unknown> | undefined) {
+  return (
+    entry?.promotedMetadata != null ||
+    entry?.promoted_metadata != null ||
+    entry?.tweetDisplayType === 'PromotedTweet' ||
+    (typeof entry?.entryId === 'string' && entry.entryId.startsWith('promoted-'))
+  );
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -290,7 +367,11 @@ function suspectPostIds(value: unknown, depth = 0): string[] {
 }
 
 /** Capture compares numeric identities before mapping or discarding duplicate records. */
-export function tweetIdentity(value: unknown, depth = 0): Array<{ id: string; author: string }> | undefined {
+export function tweetIdentity(
+  value: unknown,
+  depth = 0,
+  unavailable?: WeakSet<object>,
+): Array<{ id: string; author: string }> | undefined {
   const wrapper = record(value);
   const tweet = record(wrapper?.tweet) ?? wrapper;
   const id = tweet?.rest_id;
@@ -316,7 +397,18 @@ export function tweetIdentity(value: unknown, depth = 0): Array<{ id: string; au
     if (nested?.core === undefined && nested?.legacy === undefined) {
       continue;
     }
-    const found = tweetIdentity(result, depth + 1);
+    if (nested && unavailable?.has(nested)) {
+      const id = nested.rest_id;
+      if (
+        typeof id !== 'string' ||
+        !STABLE_ID.test(id) ||
+        [result?.rest_id, record(nested.legacy)?.id_str].some((value) => value !== undefined && value !== id)
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+    const found = tweetIdentity(result, depth + 1, unavailable);
     if (!found) {
       return undefined;
     }
@@ -361,7 +453,7 @@ export function captureTimelinePage(
   requestCursor: string | undefined,
   options: ParseTweetsOptions,
   timeline?: 'likes' | 'bookmarks' | 'account' | 'search',
-  optionalErrors = false,
+  errors: ReadError[] | boolean = false,
 ): SearchResult {
   if (!Array.isArray(instructions) || instructions.length === 0) {
     return {
@@ -378,12 +470,15 @@ export function captureTimelinePage(
       },
     };
   }
+  const optionalErrors = Array.isArray(errors) ? errors.length > 0 : errors;
+  const unavailableLinked =
+    Array.isArray(errors) && errors.length ? unavailableLinkedPosts(instructions, errors) : undefined;
   const membership = timeline === 'likes' || timeline === 'bookmarks';
   const allowUnavailableLikes = timeline === 'likes';
   const candidates: Array<{
     tweet: TweetData;
     identities: NonNullable<ReturnType<typeof tweetIdentity>>;
-    role: 'direct' | 'context' | 'pin';
+    role: EntryRole;
   }> = [];
   const authors = new Map<string, string>();
   const conflicts = new Set<string>();
@@ -398,13 +493,13 @@ export function captureTimelinePage(
   let rejectedRecordCount = 0;
   let terminateBottom = false;
   let topCount = 0;
-  const visitTweetItem = (value: unknown, role: 'direct' | 'context' | 'pin', expectedId?: string): boolean => {
+  const visitTweetItem = (value: unknown, role: EntryRole, expectedId?: string): boolean => {
     const item = record(value);
     const result = record(record(item?.tweet_results)?.result);
     if (!result) {
       return false;
     }
-    const identities = tweetIdentity(result);
+    const identities = tweetIdentity(result, 0, unavailableLinked);
     if (!identities) {
       for (const id of suspectPostIds(result)) {
         suspect.add(id);
@@ -432,7 +527,7 @@ export function captureTimelinePage(
     if (!tweet) {
       return false;
     }
-    candidates.push({ tweet, identities, role });
+    candidates.push({ tweet, identities, role: promoted(item) ? 'context' : role });
     return true;
   };
   const visitEntry = (entry: unknown, pageEvidence: boolean) => {
@@ -482,8 +577,11 @@ export function captureTimelinePage(
       const entryKey = typeof item?.entryId === 'string' ? item.entryId : undefined;
       const entryId = entryKey ? TWEET_ENTRY_ID.exec(entryKey)?.[1] : undefined;
       const tweetItem = record(content.itemContent);
-      const directMembership = Boolean(
+      const directEntry = Boolean(
         pageEvidence &&
+          !promoted(item) &&
+          !promoted(content) &&
+          !promoted(tweetItem) &&
           entryId &&
           (content.entryType === undefined || content.entryType === 'TimelineTimelineItem') &&
           (content.__typename === undefined || content.__typename === 'TimelineTimelineItem') &&
@@ -494,7 +592,7 @@ export function captureTimelinePage(
           content.cursorType === undefined &&
           content.value === undefined,
       );
-      if (membership && entryKey?.startsWith('tweet-') && (!entryId || (pageEvidence && !directMembership))) {
+      if (membership && entryKey?.startsWith('tweet-') && (!entryId || (pageEvidence && !directEntry))) {
         rejectedRecordCount++;
         invalidEntry();
         return;
@@ -521,7 +619,8 @@ export function captureTimelinePage(
         unavailable.add(entryId);
         return;
       }
-      const role = pageEvidence ? (membership && !directMembership ? 'context' : 'direct') : 'pin';
+      const role =
+        promoted(item) || promoted(content) ? 'context' : pageEvidence ? (directEntry ? 'direct' : 'context') : 'pin';
       if (!visitTweetItem(content.itemContent, role, entryId)) {
         rejectedRecordCount++;
         invalidEntry();
@@ -530,7 +629,7 @@ export function captureTimelinePage(
     }
     const wrappedItem = record(content.item)?.itemContent;
     if (wrappedItem !== undefined) {
-      if (!visitTweetItem(wrappedItem, membership ? 'context' : pageEvidence ? 'direct' : 'pin')) {
+      if (!visitTweetItem(wrappedItem, 'context')) {
         rejectedRecordCount++;
         invalidEntry();
       }
@@ -540,11 +639,25 @@ export function captureTimelinePage(
       if (timeline === 'account' && isFollowSuggestions(item?.entryId, content)) {
         return;
       }
+      // Threads can contain a real account's self-replies alongside older
+      // parents. Keep the thread visible, but never count it as an ordered
+      // run of known posts. All other modules are supplemental context.
+      const thread =
+        !membership &&
+        pageEvidence &&
+        !promoted(item) &&
+        !promoted(content) &&
+        content.entryType === 'TimelineTimelineModule' &&
+        content.displayType === 'VerticalConversation';
       for (const rawItem of content.items) {
         const moduleItem = record(rawItem);
         const value =
           record(moduleItem?.item)?.itemContent ?? moduleItem?.itemContent ?? record(moduleItem?.content)?.itemContent;
-        if (!visitTweetItem(value, membership ? 'context' : pageEvidence ? 'direct' : 'pin')) {
+        const rowId =
+          typeof moduleItem?.entryId === 'string' ? MODULE_POST_ID.exec(moduleItem.entryId)?.[1] : undefined;
+        const role =
+          thread && rowId && !promoted(moduleItem) && !promoted(record(moduleItem?.item)) ? 'thread' : 'context';
+        if (!visitTweetItem(value, role, rowId)) {
           rejectedRecordCount++;
           invalidEntry();
         }
@@ -580,6 +693,7 @@ export function captureTimelinePage(
   }
   const tweets = new Map<string, TweetData>();
   const contextTweets = new Map<string, TweetData>();
+  const threadTweets = new Map<string, TweetData>();
   const membershipEntries: MembershipEntry[] = [];
   for (const id of suspect) {
     if (authors.has(id)) {
@@ -591,9 +705,15 @@ export function captureTimelinePage(
       rejectedRecordCount++;
       continue;
     }
-    if (membership && role !== 'direct') {
-      contextTweets.set(tweet.id, tweet);
+    if (role === 'context' || role === 'thread' || (membership && role !== 'direct')) {
+      (role === 'thread' ? threadTweets : contextTweets).set(tweet.id, tweet);
       continue;
+    }
+    if (role === 'pin' && chronological.has(tweet.id)) {
+      continue;
+    }
+    if (role === 'direct' && pins.has(tweet.id) && !chronological.has(tweet.id)) {
+      tweets.delete(tweet.id);
     }
     tweets.set(tweet.id, tweet);
     (role === 'pin' ? pins : chronological).add(tweet.id);
@@ -602,21 +722,32 @@ export function captureTimelinePage(
   for (const id of conflicts) {
     unavailable.delete(id);
   }
+  for (const id of tweets.keys()) {
+    contextTweets.delete(id);
+    threadTweets.delete(id);
+  }
+  for (const id of threadTweets.keys()) {
+    contextTweets.delete(id);
+  }
   if (membership) {
     for (const id of tweets.keys()) {
       membershipEntries.push({ entryId: `tweet-${id}`, postId: id, role: 'direct' });
-      contextTweets.delete(id);
     }
     for (const id of unavailable) {
       membershipEntries.push({ entryId: `tweet-${id}`, postId: id, role: 'unavailable' });
     }
   }
   const resultTweets = [...tweets.values()];
+  if (!membership) {
+    resultTweets.push(...threadTweets.values(), ...contextTweets.values());
+  }
   const contextOnlyMembership = membership && membershipEntries.length === 0 && contextTweets.size > 0;
   const pinnedPostIds = [...pins].filter((id) => !chronological.has(id));
   const pageMetadata = {
     ...(unavailable.size > 0 ? { unavailablePostIds: [...unavailable] } : {}),
     ...(!membership && pinnedPostIds.length > 0 ? { pinnedPostIds } : {}),
+    ...(!membership && contextTweets.size > 0 ? { contextPostIds: [...contextTweets.keys()] } : {}),
+    ...(threadTweets.size > 0 ? { threadPostIds: [...threadTweets.keys()] } : {}),
     ...(membership ? { membershipEntries, contextTweets: [...contextTweets.values()] } : {}),
   };
   const diagnostic = (reason: PageDiagnostic['reason']): PageDiagnostic => ({
@@ -645,6 +776,7 @@ export function captureTimelinePage(
     malformed ||
     optionalErrors ||
     contextOnlyMembership ||
+    (!membership && terminateBottom && !chronological.size && (contextTweets.size || threadTweets.size)) ||
     bottoms.size > 1 ||
     (terminateBottom && bottoms.size > 0) ||
     // Missing pagination data cannot authorize removing previously observed memberships.

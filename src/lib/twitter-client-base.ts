@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { CaptureTransport } from './capture-transport.js';
 import { runtimeQueryIds } from './runtime-query-ids.js';
 import { type OperationName, QUERY_IDS, TARGET_QUERY_ID_OPERATIONS } from './twitter-client-constants.js';
 import type { CurrentUserResult, TwitterClientOptions } from './twitter-client-types.js';
@@ -30,6 +31,7 @@ export abstract class TwitterClientBase {
   upstreamRequests = 0;
   upstreamStatus?: number;
   upstreamRetryAt?: string;
+  protected readonly captureTransport?: CaptureTransport;
   protected authToken: string;
   protected ct0: string;
   protected cookieHeader: string;
@@ -51,6 +53,9 @@ export abstract class TwitterClientBase {
       options.userAgent ||
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
     this.timeoutMs = options.timeoutMs;
+    if (options.captureMode) {
+      this.captureTransport = new CaptureTransport(options.timeoutMs);
+    }
     this.quoteDepth = normalizeQuoteDepth(options.quoteDepth);
     this.clientUuid = randomUUID();
     this.clientDeviceId = randomUUID();
@@ -93,17 +98,55 @@ export abstract class TwitterClientBase {
     return { result: secondAttempt, refreshed: true };
   }
 
+  protected async readQueryIds(operation: OperationName, alternatives: string[]) {
+    if (this.captureTransport) {
+      return this.captureTransport.candidates(operation, alternatives);
+    }
+    const primary = await this.getQueryId(operation);
+    return [...new Set([primary, ...alternatives])];
+  }
+
+  protected async refreshReadQueryIds(operation: OperationName) {
+    if (this.captureTransport) {
+      const status = this.upstreamStatus;
+      const retryAt = this.upstreamRetryAt;
+      const failure = await this.captureTransport.repair(operation, (url, init) => this.fetchWithTimeout(url, init));
+      // A successful asset download cannot turn a failed API read into HTTP 200.
+      if (failure?.errorCode === 'upstream' && this.upstreamStatus === 200) {
+        this.upstreamStatus = status;
+        this.upstreamRetryAt = retryAt;
+      }
+      return failure;
+    }
+    await this.refreshQueryIds();
+    return undefined;
+  }
+
   protected async getTweetDetailQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId('TweetDetail');
-    return Array.from(new Set([primary, '97JF30KziU00483E_8elBA', 'aFvUsJm2c-oDkJV75blV6g']));
+    return this.readQueryIds('TweetDetail', ['97JF30KziU00483E_8elBA', 'aFvUsJm2c-oDkJV75blV6g']);
   }
 
   protected async getSearchTimelineQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId('SearchTimeline');
-    return Array.from(new Set([primary, 'M1jEez78PEfVfbQLvlWMvQ', '5h0kNbk3ii97rmfY6CdgAA', 'Tp1sewRU1AsZpBWhqCZicQ']));
+    return this.readQueryIds('SearchTimeline', [
+      'M1jEez78PEfVfbQLvlWMvQ',
+      '5h0kNbk3ii97rmfY6CdgAA',
+      'Tp1sewRU1AsZpBWhqCZicQ',
+    ]);
   }
 
   protected async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    if (this.captureTransport) {
+      return this.captureTransport.fetch(
+        url,
+        init,
+        () => {
+          this.upstreamRequests++;
+          this.upstreamStatus = undefined;
+          this.upstreamRetryAt = undefined;
+        },
+        (response) => this.observeResponse(response),
+      );
+    }
     this.upstreamRequests++;
     this.upstreamStatus = undefined;
     this.upstreamRetryAt = undefined;

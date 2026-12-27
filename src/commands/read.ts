@@ -43,7 +43,12 @@ export function registerReadCommands(program: Command, ctx: CliContext): void {
         process.exit(1);
       }
 
-      const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+      const client = new TwitterClient({
+        cookies,
+        timeoutMs,
+        quoteDepth,
+        ...(captureRead ? { captureMode: true } : {}),
+      });
       const includeRaw = cmdOpts.jsonFull ?? false;
       const result = await client.getTweet(tweetId, { includeRaw, ...(captureRead ? { captureRead } : {}) });
 

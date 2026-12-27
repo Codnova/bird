@@ -65,29 +65,27 @@ export function safeCaptureError(
 /** Stable machine-readable output, independent of the ordinary display-oriented JSON. */
 export function printCaptureResult(result: SearchResult, transport?: CaptureTransport | number): void {
   console.log(
-    JSON.stringify(
-      {
-        tweets: result.tweets ?? [],
-        ...(result.pinnedPostIds?.length ? { pinnedPostIds: result.pinnedPostIds } : {}),
-        ...captureMetrics(
-          transport,
-          result.pageDiagnostic?.reason ??
-            (result.graphqlFailure && result.errorCode === 'upstream' ? 'graphql_error' : result.errorCode) ??
-            (result.terminalEvidence === 'inferred' ? 'inferred' : result.pageOutcome),
-        ),
-        nextCursor: result.nextCursor ?? null,
-        pageOutcome: result.pageOutcome ?? 'invalid',
-        ...(result.terminalEvidence ? { terminalEvidence: result.terminalEvidence } : {}),
-        ...(result.owner ? { owner: result.owner } : {}),
-        ...(result.membershipEntries ? { membershipEntries: result.membershipEntries } : {}),
-        ...(result.contextTweets?.length ? { contextTweets: result.contextTweets } : {}),
-        ...(result.unavailablePostIds?.length ? { unavailablePostIds: result.unavailablePostIds } : {}),
-        ...(result.pageDiagnostic ? { pageDiagnostic: result.pageDiagnostic } : {}),
-        ...(result.success ? {} : safeCaptureError(result.error, result.errorCode)),
-      },
-      null,
-      2,
-    ),
+    JSON.stringify({
+      tweets: result.tweets ?? [],
+      ...(result.pinnedPostIds?.length ? { pinnedPostIds: result.pinnedPostIds } : {}),
+      ...(result.contextPostIds?.length ? { contextPostIds: result.contextPostIds } : {}),
+      ...(result.threadPostIds?.length ? { threadPostIds: result.threadPostIds } : {}),
+      ...captureMetrics(
+        transport,
+        result.pageDiagnostic?.reason ??
+          (result.graphqlFailure && result.errorCode === 'upstream' ? 'graphql_error' : result.errorCode) ??
+          (result.terminalEvidence === 'inferred' ? 'inferred' : result.pageOutcome),
+      ),
+      nextCursor: result.nextCursor ?? null,
+      pageOutcome: result.pageOutcome ?? 'invalid',
+      ...(result.terminalEvidence ? { terminalEvidence: result.terminalEvidence } : {}),
+      ...(result.owner ? { owner: result.owner } : {}),
+      ...(result.membershipEntries ? { membershipEntries: result.membershipEntries } : {}),
+      ...(result.contextTweets?.length ? { contextTweets: result.contextTweets } : {}),
+      ...(result.unavailablePostIds?.length ? { unavailablePostIds: result.unavailablePostIds } : {}),
+      ...(result.pageDiagnostic ? { pageDiagnostic: result.pageDiagnostic } : {}),
+      ...(result.success ? {} : safeCaptureError(result.error, result.errorCode)),
+    }),
   );
   if (!result.success || !result.pageOutcome) {
     process.exitCode = 1;

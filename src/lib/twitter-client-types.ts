@@ -366,6 +366,10 @@ export type SearchResult = (
   unavailablePostIds?: string[];
   /** Posts encountered only as pins, never in chronological entries on this page. */
   pinnedPostIds?: string[];
+  /** Supplemental non-member rows, never evidence of chronological progress. */
+  contextPostIds?: string[];
+  /** Recognized conversation rows shown in a feed, excluded from chronological progress. */
+  threadPostIds?: string[];
 };
 
 export interface CurrentUserResult {
@@ -414,6 +418,8 @@ export interface AboutAccountResult {
 }
 
 export interface TwitterClientOptions {
+  /** A single, metered archive command. Leave disabled on multi-page clients. */
+  captureMode?: boolean;
   cookies: TwitterCookies;
   userAgent?: string;
   timeoutMs?: number;

@@ -17,6 +17,8 @@ import { extractCursorFromInstructions, parseTweetsFromInstructions } from './tw
 
 const QUERY_UNSPECIFIED_REGEX = /query:\s*unspecified/i;
 
+const NUMERIC_LIST_ID = /^\d+$/;
+
 function isQueryIdMismatch(errors: Array<{ message?: string }>): boolean {
   return errors.some((error) => QUERY_UNSPECIFIED_REGEX.test(error.message ?? ''));
 }
@@ -127,8 +129,7 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
     }
 
     private async getListTimelineQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('ListLatestTweetsTimeline');
-      return Array.from(new Set([primary, '2TemLyqrMpTeAmysdbnVqw']));
+      return this.readQueryIds('ListLatestTweetsTimeline', ['2TemLyqrMpTeAmysdbnVqw']);
     }
 
     /**
@@ -433,6 +434,9 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
             const data = (await response.json()) as {
               data?: {
                 list?: {
+                  id_str?: string;
+                  rest_id?: string;
+                  id?: string;
                   tweets_timeline?: {
                     timeline?: {
                       instructions?: Array<{
@@ -455,16 +459,40 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
 
             if (options.capturePage) {
               const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
               if (failure) {
                 return failure;
               } else {
+                const observed = data.data?.list;
+                // The optional GraphQL node ID can be opaque. Check every
+                // supplied numeric identity before admitting posts or cursors.
+                const id = observed?.id;
+                if (
+                  (observed?.id_str !== undefined && observed.id_str !== listId) ||
+                  (observed?.rest_id !== undefined && observed.rest_id !== listId) ||
+                  (id !== undefined && NUMERIC_LIST_ID.test(id) && id !== listId)
+                ) {
+                  return {
+                    success: false as const,
+                    error: 'List identity mismatch',
+                    errorCode: 'identity_conflict' as const,
+                    had404: false,
+                  };
+                }
                 const captureResult = captureTimelinePage(
                   data.data?.list?.tweets_timeline?.timeline?.instructions,
                   pageCursor,
                   { quoteDepth: this.quoteDepth, includeRaw },
                   undefined,
-                  Boolean(data.errors?.length),
+                  data.errors,
                 );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('ListLatestTweetsTimeline', queryId);
+                }
                 return {
                   success: true as const,
                   tweets: captureResult.tweets ?? [],
@@ -505,7 +533,10 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('ListLatestTweetsTimeline');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
