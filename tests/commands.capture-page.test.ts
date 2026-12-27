@@ -25,6 +25,7 @@ function withCachedAlternatives() {
         [
           'UserTweets',
           'UserTweetsAndReplies',
+          'UserRepliesTimeline',
           'ListLatestTweetsTimeline',
           'SearchTimeline',
           'Likes',
@@ -826,6 +827,304 @@ describe('stable account capture', () => {
       upstreamRequests: 1,
     });
   });
+  it('reads only the Replies operation and marks authored replies inside a conversation', async () => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    withCachedAlternatives();
+    const replying = (id: string, parent = '501') => {
+      const row = tweet(id);
+      Object.assign(row.content.itemContent.tweet_results.result, {
+        legacy: { full_text: 'response', in_reply_to_status_id_str: parent },
+      });
+      return row;
+    };
+    const other = replying('504');
+    Object.assign(other.content.itemContent.tweet_results.result, {
+      core: { user_results: { result: { rest_id: '222', legacy: { screen_name: 'other' } } } },
+    });
+    const ad = replying('505');
+    Object.assign(ad.content, { promotedMetadata: {} });
+    const repost = replying('506');
+    Object.assign(repost.content.itemContent.tweet_results.result, {
+      retweeted_status_result: {},
+    });
+    const instructions = [
+      { type: 'TimelinePinEntry', entry: replying('507') },
+      add(
+        {
+          entryId: 'profile-conversation-502',
+          content: {
+            entryType: 'TimelineTimelineModule',
+            displayType: 'VerticalConversation',
+            items: [tweet('501'), replying('502'), other].map((entry) => ({
+              entryId: `profile-conversation-502-${entry.entryId}`,
+              item: entry.content,
+            })),
+          },
+        },
+        replying('503'),
+        ad,
+        repost,
+        cursor('older'),
+      ),
+    ];
+    const upstream = vi.fn(async (_url: string) =>
+      Response.json({ data: { user: { result: { rest_id: '100', timeline: { timeline: { instructions } } } } } }),
+    );
+    vi.stubGlobal('fetch', upstream);
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync([
+      'node',
+      'bird',
+      'user-tweets',
+      'fixture',
+      '--capture-page',
+      '--user-id',
+      '100',
+      '--replies-only',
+      '--cursor',
+      'prior',
+      '--count',
+      '60',
+    ]);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const url = new URL(upstream.mock.calls[0][0]);
+    expect(url.pathname.endsWith('/fixture_secondary/UserRepliesTimeline')).toBe(true);
+    expect(JSON.parse(url.searchParams.get('variables') ?? '{}')).toEqual({
+      userId: '100',
+      count: 20,
+      cursor: 'prior',
+      withCommunity: true,
+      withVoice: true,
+      includePromotedContent: false,
+    });
+    const result = JSON.parse(out.mock.calls[0][0] as string);
+    expect(result).toMatchObject({
+      pageOutcome: 'continuation',
+      nextCursor: 'older',
+      upstreamRequests: 1,
+      timelineVariant: 'UserRepliesTimeline',
+      firstPage: false,
+      threadPostIds: ['501', '502', '504'],
+      contextPostIds: ['505'],
+      pinnedPostIds: ['507'],
+      replyPostIds: ['503', '502'],
+      replyEntryIds: ['502', '503'],
+    });
+    expect(result.tweets).toHaveLength(7);
+    expect(result.tweets[0]).not.toHaveProperty('_raw');
+  });
+  it.each([
+    'bottom',
+    'repeated',
+    'partial',
+  ])('preserves cursor scope across two conversation-only Replies pages with %s outcome', async (ending) => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    vi.stubEnv('BIRD_CAPTURE_ATTEMPTS', '1');
+    withCachedAlternatives();
+    const upstream = vi.fn(async (url: string) => {
+      const parsed = new URL(url);
+      const prior = JSON.parse(parsed.searchParams.get('variables') ?? '{}').cursor;
+      const id = prior ? '510' : '511';
+      const response = (postId: string, target: string) => {
+        const row = tweet(postId);
+        Object.assign(row.content.itemContent.tweet_results.result, {
+          legacy: { full_text: 'reply', in_reply_to_status_id_str: target },
+        });
+        return row;
+      };
+      const entry = {
+        entryId: `profile-conversation-${id}`,
+        content: {
+          entryType: 'TimelineTimelineModule',
+          displayType: 'VerticalConversation',
+          items: [response('505', '500'), response(id, '505')].map((row) => ({
+            entryId: `profile-conversation-${id}-${row.entryId}`,
+            item: row.content,
+          })),
+        },
+      };
+      const instructions = prior && ending !== 'repeated' ? [add(entry), terminal] : [add(entry, cursor('next'))];
+      const errors =
+        prior && ending === 'partial'
+          ? [
+              {
+                code: 50,
+                message: 'User not found',
+                path: [
+                  'user',
+                  'result',
+                  'timeline',
+                  'timeline',
+                  'instructions',
+                  0,
+                  'entries',
+                  0,
+                  'content',
+                  'items',
+                  1,
+                  'item',
+                  'itemContent',
+                  'tweet_results',
+                  'result',
+                  'reply_to_results',
+                  'result',
+                  'core',
+                  'user_results',
+                  'result',
+                ],
+              },
+            ]
+          : undefined;
+      return Response.json({
+        data: { user: { result: { rest_id: '100', timeline: { timeline: { instructions } } } } },
+        errors,
+      });
+    });
+    vi.stubGlobal('fetch', upstream);
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const args = [
+      'node',
+      'bird',
+      'user-tweets',
+      'fixture',
+      '--capture-page',
+      '--user-id',
+      '100',
+      '--replies-only',
+      '--json-full',
+    ];
+    await buildProgram().parseAsync(args);
+    const first = JSON.parse(out.mock.calls[0][0] as string);
+    expect(first).toMatchObject({
+      firstPage: true,
+      pageOutcome: 'continuation',
+      nextCursor: 'next',
+      replyPostIds: ['505', '511'],
+      replyEntryIds: ['511'],
+      upstreamRequests: 1,
+    });
+    await buildProgram().parseAsync([...args, '--cursor', first.nextCursor]);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    const second = JSON.parse(out.mock.calls[1][0] as string);
+    const last = {
+      bottom: { pageOutcome: 'terminal', terminalEvidence: 'bottom', nextCursor: null },
+      repeated: { pageOutcome: 'stalled', pageDiagnostic: { reason: 'repeated_cursor' } },
+      partial: {
+        pageOutcome: 'invalid',
+        errorCode: 'upstream',
+        nextCursor: null,
+        pageDiagnostic: { reason: 'optional_field_error' },
+      },
+    }[ending];
+    expect(second).toMatchObject({
+      firstPage: false,
+      replyPostIds: ['505', '510'],
+      replyEntryIds: ['510'],
+      upstreamRequests: 1,
+      ...last,
+    });
+  });
+  it.each(['100', '200'])('handles a Relay Replies response for profile %s without a second lookup', async (id) => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    withCachedAlternatives();
+    const instructions = [
+      {
+        __typename: 'TimelineAddEntries',
+        entries: [
+          {
+            entry_id: 'tweet-502',
+            content: {
+              __typename: 'TimelineTimelineItem',
+              itemContent: {
+                __typename: 'TimelineTweet',
+                tweet_results: {
+                  result: {
+                    __typename: 'Tweet',
+                    rest_id: '502',
+                    core: { user_results: { result: { rest_id: '100', core: { screen_name: 'fixture' } } } },
+                    details: { full_text: 'sample', created_at_ms: '1704067200123' },
+                    reply_to_results: { rest_id: '501' },
+                  },
+                },
+              },
+            },
+          },
+          {
+            entry_id: 'cursor-bottom-2',
+            content: { __typename: 'TimelineTimelineCursor', cursor_type: 'BOTTOM', value: 'older' },
+          },
+        ],
+      },
+    ];
+    const result = {
+      id: Buffer.from(`User:${id}`).toString('base64'),
+      profile_user_replies_timeline: { timeline: { instructions } },
+    };
+    const upstream = vi.fn(async () => Response.json({ data: { user_result_by_screen_name: { result } } }));
+    vi.stubGlobal('fetch', upstream);
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync([
+      'node',
+      'bird',
+      'user-tweets',
+      'fixture',
+      '--capture-page',
+      '--user-id',
+      '100',
+      '--replies-only',
+      '--json-full',
+    ]);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const page = JSON.parse(out.mock.calls[0][0] as string);
+    expect(page).toMatchObject({ timelineVariant: 'UserRepliesTimeline', upstreamRequests: 1, firstPage: true });
+    const expected =
+      id === '100'
+        ? {
+            pageOutcome: 'continuation',
+            replyPostIds: ['502'],
+            replyEntryIds: ['502'],
+            tweets: [{ id: '502', authorId: '100', createdAt: '2024-01-01T00:00:00.123Z', inReplyToStatusId: '501' }],
+            nextCursor: 'older',
+          }
+        : { pageOutcome: 'invalid', tweets: [], nextCursor: null };
+    expect(page).toMatchObject(expected);
+  });
+  it.each([
+    [404, '', 'empty_404'],
+    [404, 'private provider body', 'http_404'],
+    [404, '{"errors":[{"message":"Query: Unspecified private provider body"}]}', 'query_rejected'],
+    [200, '{"errors":[{"message":"Query: Unspecified private provider body"}]}', 'query_rejected'],
+  ])('diagnoses a rejected Replies request without another fetch (%i, %s)', async (status, body, reason) => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    withCachedAlternatives();
+    const upstream = vi.fn(async () => new Response(body, { status }));
+    vi.stubGlobal('fetch', upstream);
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await buildProgram().parseAsync([
+      'node',
+      'bird',
+      'user-tweets',
+      'fixture',
+      '--capture-page',
+      '--user-id',
+      '100',
+      '--replies-only',
+    ]);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const stdout = out.mock.calls[0][0] as string;
+    expect(stdout).not.toContain('private provider body');
+    expect(JSON.parse(stdout)).toMatchObject({
+      timelineVariant: 'UserRepliesTimeline',
+      profileFailure: reason,
+      errorCode: 'upstream',
+      pageOutcome: 'invalid',
+      upstreamRequests: 1,
+      upstreamStatus: status,
+      nextCursor: null,
+      tweets: [],
+    });
+    expect(process.exitCode).toBe(1);
+  });
   it('compares one replies page while keeping parent roles and the supplied cursor', async () => {
     vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
     const parent = tweet('501');
@@ -960,6 +1259,10 @@ describe('stable account capture', () => {
       ['--include-replies'],
       ['--include-replies', '--capture-page'],
       ['--include-replies', '--user-id', '100'],
+      ['--replies-only'],
+      ['--replies-only', '--capture-page'],
+      ['--replies-only', '--user-id', '100'],
+      ['--replies-only', '--include-replies', '--capture-page', '--user-id', '100'],
     ]) {
       await buildProgram().parseAsync(['node', 'bird', 'user-tweets', 'fixture', ...flags]);
       expect(process.exitCode).toBe(2);

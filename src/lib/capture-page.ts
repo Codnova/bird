@@ -203,30 +203,51 @@ export async function readHttpFailure(response: Response) {
     errorCode,
     had404: status === 404 && errorCode === 'upstream' && !rejectedCursor && !embeddedFailure,
     compatibilityFailure,
+    emptyBody: !body.trim(),
   };
 }
 
-// A lookup of a quoted/reposted author is not a lookup of the requested
-// account. Require an explicit post path and the linked author's own result.
-// Any session error or ambiguous target must still take precedence.
+// A missing author on a linked post must not disable the profile being
+// collected. Match the complete link chain inside an explicit tweet result.
+// A missing root author, unrelated path or session failure takes precedence.
 function isEmbeddedAuthorError(error: ReadError): boolean {
   const path = error?.path;
   if (!Array.isArray(path) || readErrorCode([error]) !== 'unavailable') {
     return false;
   }
   const post = path.indexOf('tweet_results');
-  const embedded = path.findIndex(
-    (key, i) => i > post + 1 && (key === 'quoted_status_result' || key === 'retweeted_status_result'),
-  );
-  const author = path.lastIndexOf('core');
+  if (post < 0 || path[post + 1] !== 'result') {
+    return false;
+  }
+  let at = post + 2;
+  if (path[at] === 'tweet') {
+    at++;
+  }
+  const initial = at;
+  while (at < path.length && path[at] !== 'core') {
+    if (path[at] === 'legacy') {
+      at++;
+    }
+    const link = path[at];
+    if (
+      (link !== 'quoted_status_result' &&
+        link !== 'retweeted_status_result' &&
+        link !== 'quoted_tweet_results' &&
+        link !== 'retweeted_status_results' &&
+        link !== 'reply_to_results') ||
+      path[at + 1] !== 'result'
+    ) {
+      return false;
+    }
+    at += 2;
+    if (path[at] === 'tweet') {
+      at++;
+    }
+  }
   return (
-    post >= 0 &&
-    path[post + 1] === 'result' &&
-    embedded > post &&
-    path[embedded + 1] === 'result' &&
-    author > embedded + 1 &&
-    path[author + 1] === 'user_results' &&
-    (path.length === author + 2 || (path[author + 2] === 'result' && path.length === author + 3))
+    at > initial &&
+    path[at + 1] === 'user_results' &&
+    (path.length === at + 2 || (path[at + 2] === 'result' && path.length === at + 3))
   );
 }
 
@@ -254,7 +275,16 @@ function unavailableLinkedPosts(instructions: unknown[], errors: ReadError[]) {
         node = undefined;
         break;
       }
-      node = (node as Record<string, unknown>)[String(key)];
+      // Relay retains the raw linked post but tweetIdentity visits its
+      // normalized copy. Follow the matching alias to that same object.
+      const fields = node as Record<string, unknown>;
+      if (key === 'quoted_tweet_results') {
+        node = fields.quoted_status_result;
+      } else if (key === 'retweeted_status_results') {
+        node = fields.retweeted_status_result;
+      } else {
+        node = fields[String(key)];
+      }
     }
     const linked = record(node);
     const user = record(record(linked?.core)?.user_results)?.result;
@@ -314,6 +344,7 @@ export function captureReadFailure(page: {
   error: string;
   errorCode?: ErrorCode;
   graphqlFailure?: true;
+  profileFailure?: SearchResult['profileFailure'];
 }): SearchResult {
   return {
     success: false,
@@ -321,11 +352,13 @@ export function captureReadFailure(page: {
     error: page.error,
     errorCode: page.errorCode ?? classifyReadError(page.error),
     ...(page.graphqlFailure ? { graphqlFailure: true } : {}),
+    ...(page.profileFailure ? { profileFailure: page.profileFailure } : {}),
   };
 }
 
 const TWEET_ENTRY_ID = /^tweet-([1-9]\d{0,19})$/;
 const MODULE_POST_ID = /(?:^|-)tweet-([1-9]\d{0,19})$/;
+const PROFILE_CONVERSATION_ID = /^profile-conversation-([1-9]\d{0,19})$/;
 const FOLLOW_SUGGESTIONS_ID = /^who-to-follow-\d+$/;
 const STABLE_ID = /^[1-9]\d{0,29}$/;
 type EntryRole = 'direct' | 'context' | 'pin' | 'thread';
@@ -341,6 +374,42 @@ function promoted(entry: Record<string, unknown> | undefined) {
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+// X can assign the conversation a synthetic ID unrelated to either post.
+// On this layout only the final required row is the reply. Verify both the
+// ordered list of post IDs and its link to the preceding, optional parent.
+// A malformed declaration cannot fall back to guessing from the module ID.
+function replyAnchor(moduleId: string, content: Record<string, unknown>, rows: unknown[]) {
+  const token = PROFILE_CONVERSATION_ID.exec(moduleId)?.[1];
+  if (!token) {
+    return;
+  }
+  const metadata = record(content.metadata)?.conversationMetadata;
+  if (metadata === undefined && !rows.some((r) => record(r)?.dispensable !== undefined)) {
+    return { id: token };
+  }
+  const ids = record(metadata)?.allTweetIds;
+  if (!Array.isArray(ids) || ids.length !== rows.length || ids.length < 2 || new Set(ids).size !== ids.length) {
+    return;
+  }
+  for (const [i, raw] of rows.entries()) {
+    const r = record(raw);
+    const id = ids[i];
+    const optional = i < rows.length - 1;
+    if (
+      typeof id !== 'string' ||
+      !STABLE_ID.test(id) ||
+      r?.entryId !== `${moduleId}-tweet-${id}` ||
+      r.dispensable !== optional ||
+      promoted(r) ||
+      promoted(record(r.item)) ||
+      promoted(record(r.content))
+    ) {
+      return;
+    }
+  }
+  return { id: ids[ids.length - 1] as string, parent: ids[ids.length - 2] as string };
 }
 
 function linkedTweetResults(tweet: Record<string, unknown> | undefined) {
@@ -452,7 +521,7 @@ function isFollowSuggestions(entryId: unknown, content: Record<string, unknown>)
 export function captureTimelinePage(
   instructions: unknown,
   requestCursor: string | undefined,
-  options: ParseTweetsOptions,
+  options: ParseTweetsOptions & { replyAuthorId?: string },
   timeline?: 'likes' | 'bookmarks' | 'account' | 'search',
   errors: ReadError[] | boolean = false,
   envelope?: unknown,
@@ -488,6 +557,13 @@ export function captureTimelinePage(
   const suspect = new Set<string>();
   const pins = new Set<string>();
   const chronological = new Set<string>();
+  // A Replies tab page can consist entirely of conversations. Keep the
+  // parents for display, but only a matching author's actual replies count.
+  const replyTargets = new Map<string, string | null>();
+  // Keep provider order separately from the role-based output order. A
+  // self-reply can occur both as an old parent and as a focal entry. Only
+  // unambiguous positions are safe for dating a reply page.
+  const replyPositions = new Map<string, boolean>();
   const unavailable = new Set<string>();
   const bottoms = new Set<string>();
   let malformed = false;
@@ -497,7 +573,7 @@ export function captureTimelinePage(
   let rejectedRecordCount = 0;
   let terminateBottom = false;
   let topCount = 0;
-  const visitTweetItem = (value: unknown, role: EntryRole, expectedId?: string): boolean => {
+  const visitTweetItem = (value: unknown, role: EntryRole, expectedId?: string, focal = false): boolean => {
     const item = record(value);
     const result = record(record(item?.tweet_results)?.result);
     if (!result) {
@@ -531,7 +607,36 @@ export function captureTimelinePage(
     if (!tweet) {
       return false;
     }
-    candidates.push({ tweet, identities, role: promoted(item) ? 'context' : role });
+    const resolvedRole = promoted(item) ? 'context' : role;
+    if (options.replyAuthorId) {
+      replyPositions.set(
+        tweet.id,
+        !replyPositions.has(tweet.id) && (resolvedRole === 'direct' || (resolvedRole === 'thread' && focal)),
+      );
+    }
+    if (
+      options.replyAuthorId &&
+      tweet.authorId === options.replyAuthorId &&
+      (resolvedRole === 'direct' || resolvedRole === 'thread')
+    ) {
+      const raw = record(result.tweet) ?? result;
+      const legacy = record(raw.legacy);
+      const parent = tweet.inReplyToStatusId;
+      if (parent != null && (typeof parent !== 'string' || !STABLE_ID.test(parent) || parent === tweet.id)) {
+        conflicts.add(tweet.id);
+        return false;
+      }
+      const repost =
+        raw.retweeted_status_result != null ||
+        legacy?.retweeted_status_result != null ||
+        legacy?.retweeted_status_id_str != null;
+      const target = repost ? null : (parent ?? null);
+      if (replyTargets.has(tweet.id) && replyTargets.get(tweet.id) !== target) {
+        conflicts.add(tweet.id);
+      }
+      replyTargets.set(tweet.id, target);
+    }
+    candidates.push({ tweet, identities, role: resolvedRole });
     return true;
   };
   const visitEntry = (entry: unknown, pageEvidence: boolean) => {
@@ -656,6 +761,11 @@ export function captureTimelinePage(
         !promoted(content) &&
         content.entryType === 'TimelineTimelineModule' &&
         content.displayType === 'VerticalConversation';
+      const anchor =
+        options.replyAuthorId && thread && typeof item?.entryId === 'string'
+          ? replyAnchor(item.entryId, content, content.items)
+          : undefined;
+      const firstRow = candidates.length;
       for (const rawItem of content.items) {
         const moduleItem = record(rawItem);
         const value =
@@ -663,10 +773,38 @@ export function captureTimelinePage(
         const rowId =
           typeof moduleItem?.entryId === 'string' ? MODULE_POST_ID.exec(moduleItem.entryId)?.[1] : undefined;
         const role =
-          thread && rowId && !promoted(moduleItem) && !promoted(record(moduleItem?.item)) ? 'thread' : 'context';
-        if (!visitTweetItem(value, role, rowId)) {
+          thread &&
+          rowId &&
+          !promoted(moduleItem) &&
+          !promoted(record(moduleItem?.item)) &&
+          !promoted(record(moduleItem?.content))
+            ? 'thread'
+            : 'context';
+        const focal =
+          role === 'thread' &&
+          anchor !== undefined &&
+          anchor.id === rowId &&
+          (anchor.parent !== undefined ||
+            moduleItem?.entryId === `profile-conversation-${rowId}-tweet-${rowId}` ||
+            moduleItem?.entryId === `conversation-tweet-${rowId}` ||
+            moduleItem?.entryId === `tweet-${rowId}`);
+        if (!visitTweetItem(value, role, rowId, focal)) {
           rejectedRecordCount++;
           invalidEntry();
+        }
+      }
+      // Even matching entry IDs cannot turn an older parent displayed with
+      // a newer reply into a reliable lower bound for this conversation.
+      if (anchor) {
+        const rows = candidates.slice(firstRow);
+        if (
+          rows.some(({ tweet }) => tweet.inReplyToStatusId === anchor.id) ||
+          (anchor.parent &&
+            (rows.length !== content.items.length ||
+              rows.some((r) => r.role !== 'thread') ||
+              rows.at(-1)?.tweet.inReplyToStatusId !== anchor.parent))
+        ) {
+          replyPositions.set(anchor.id, false);
         }
       }
       return;
@@ -753,7 +891,26 @@ export function captureTimelinePage(
   }
   const contextOnlyMembership = membership && membershipEntries.length === 0 && contextTweets.size > 0;
   const pinnedPostIds = [...pins].filter((id) => !chronological.has(id));
+  const replies = options.replyAuthorId
+    ? new Set(
+        resultTweets
+          .filter(
+            (t) =>
+              t.inReplyToStatusId &&
+              replyTargets.get(t.id) === t.inReplyToStatusId &&
+              !pinnedPostIds.includes(t.id) &&
+              !contextTweets.has(t.id),
+          )
+          .map((t) => t.id),
+      )
+    : undefined;
   const pageMetadata = {
+    ...(replies
+      ? {
+          replyPostIds: [...replies],
+          replyEntryIds: [...replyPositions].flatMap(([id, focal]) => (focal && replies.has(id) ? [id] : [])),
+        }
+      : {}),
     ...(unavailable.size > 0 ? { unavailablePostIds: [...unavailable] } : {}),
     ...(!membership && pinnedPostIds.length > 0 ? { pinnedPostIds } : {}),
     ...(!membership && contextTweets.size > 0 ? { contextPostIds: [...contextTweets.keys()] } : {}),
@@ -787,7 +944,14 @@ export function captureTimelinePage(
     malformed ||
     optionalErrors ||
     contextOnlyMembership ||
-    (!membership && terminateBottom && !chronological.size && (contextTweets.size || threadTweets.size)) ||
+    (!membership &&
+      terminateBottom &&
+      !chronological.size &&
+      !replies?.size &&
+      (contextTweets.size || threadTweets.size)) ||
+    // The Replies tab is separate from the chronological account feed. It
+    // never infers completion from a missing cursor or from parents alone.
+    (replies !== undefined && ((!terminateBottom && !bottoms.size) || (!!resultTweets.length && !replies.size))) ||
     bottoms.size > 1 ||
     (terminateBottom && bottoms.size > 0) ||
     // Missing pagination data cannot authorize removing previously observed memberships.

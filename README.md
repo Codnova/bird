@@ -294,6 +294,7 @@ For archive software, use `--capture-page` with `list-timeline`, `user-tweets`, 
 
 ```bash
 bird user-tweets @handle --count 20 --capture-page --json-full
+bird user-tweets @handle --user-id 123456789 --capture-page --replies-only --json-full
 bird bookmarks --capture-page --cursor "<previous cursor>" --json
 bird likes --all --max-pages 1 --capture-page --json-full --owner-handle "<your handle>"
 ```
@@ -302,7 +303,11 @@ Capture mode always prints one JSON object and reads one **whole** upstream time
 
 The [replies comparison](docs/account-replies.md) supports an optional one-page read for a known numeric account ID. The [offline replay guide](docs/capture-structure.md) describes how to reproduce unexpected response layouts without retaining post text or requesting another page.
 
-For a known account, `user-tweets HANDLE --capture-page --user-id ID` uses the numeric ID as the authority and skips the handle lookup. A different ID in the returned timeline stops capture. An explicit `UserUnavailable` result is reported as unavailable. List capture disables the optional translation lookup that can fail an entire page. On account, List and search pages, posts encountered only as pins appear in the optional `pinnedPostIds` array. Keep the content and exclude those IDs from chronological progress. A post that also appears as an ordinary entry on the same page remains chronological.
+For a known account, `user-tweets HANDLE --capture-page --user-id ID` uses the numeric ID as the authority and skips the handle lookup. A different ID in the returned timeline stops capture. An explicit `UserUnavailable` result is reported as unavailable.
+
+Add `--replies-only` to read the [dedicated Replies tab](docs/account-replies.md) in one request. Use `replyPostIds` to distinguish the requested account’s replies from conversation context. The older `--include-replies` experiment uses a separate combined timeline that returned 404 during testing. Neither comparison automatically retries.
+
+List capture disables the optional translation lookup that can fail an entire page. On account, List and search pages, posts encountered only as pins appear in the optional `pinnedPostIds` array. Keep the content and exclude those IDs from chronological progress. A post that also appears as an ordinary entry on the same page remains chronological.
 
 Search can return an explicit bottom stop alongside a bottom cursor. For a clean, empty pair of top and bottom cursor entries, Bird reports `pageDiagnostic.emptySearchBoundary: true` alongside `conflicting_cursors`. The page stays invalid. An archive can use this hint to start a separate, narrower search with known overlap. No cursor from the conflicting page is usable.
 
@@ -391,12 +396,12 @@ Runtime cache:
 - Override path: `BIRD_QUERY_IDS_CACHE=/path/to/file.json`
 - The default freshness period is 24 hours. Capture reads track the last update for each operation independently.
 
-For archive capture, Bird tries a fresh cached ID, the shipped ID and distinct fallback choices. A stale cached ID is tried after the shipped mapping. A successful fallback is saved atomically. If an operation has changed, a limited discovery pass may supply a new candidate. Per-operation markers next to the cache limit automatic discovery to once every 15 minutes, including failed attempts. Discovery stops on a throttle, challenge or authentication error. Other CLI commands retain their normal pagination and retry behavior.
+Bird keeps IDs proven by successful reads in a separate `verified` map. Single-attempt capture and both Replies comparisons prefer a proven ID even after 24 hours. Other captures can try the shipped ID before expired values and distinct fallbacks. A manual catalog refresh cannot overwrite the verified map. Validated reads save their winning ID atomically. If an operation has changed, a limited discovery pass may supply a new candidate. Per-operation markers next to the cache limit automatic discovery to once every 15 minutes, including failed attempts. Discovery stops on a throttle, challenge or authentication error. Other CLI commands retain their normal pagination and retry behavior.
 
-Refresh on demand:
+The runtime and baseline updater share a scanner for the classic client, including scripts loaded separately for Lists, Bookmarks and Home. Automatic capture repair saves a discovered candidate only after a successful read. The manual command below reports the operations found in public scripts under `refresh.found` and those retaining previous values or defaults under `refresh.unchanged`. A missing page or an unrelated script can lead to a fallback document within the existing limits. A verification prompt ends discovery. Conflicting declarations leave the previous mapping intact. Finding an ID does not establish that X will accept it.
 
 ```bash
-bird query-ids --fresh
+bird query-ids --fresh --json
 ```
 
 Exit codes:

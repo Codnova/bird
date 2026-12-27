@@ -68,6 +68,10 @@ export function printCaptureResult(result: SearchResult, transport?: CaptureTran
     JSON.stringify({
       tweets: result.tweets ?? [],
       ...(result.timelineVariant ? { timelineVariant: result.timelineVariant } : {}),
+      ...(result.firstPage !== undefined ? { firstPage: result.firstPage } : {}),
+      ...(result.replyPostIds ? { replyPostIds: result.replyPostIds } : {}),
+      ...(result.replyEntryIds ? { replyEntryIds: result.replyEntryIds } : {}),
+      ...(result.profileFailure ? { profileFailure: result.profileFailure } : {}),
       ...(result.pinnedPostIds?.length ? { pinnedPostIds: result.pinnedPostIds } : {}),
       ...(result.contextPostIds?.length ? { contextPostIds: result.contextPostIds } : {}),
       ...(result.threadPostIds?.length ? { threadPostIds: result.threadPostIds } : {}),

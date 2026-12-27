@@ -236,6 +236,24 @@ export function buildHomeTimelineFeatures(): Record<string, boolean> {
   });
 }
 
+// The dedicated profile tab declares additional optional fields. Keep
+// their defaults local to this operation so ordinary feed requests stay stable.
+export function buildUserRepliesFeatures(): Record<string, boolean> {
+  return applyFeatureOverrides('userReplies', {
+    ...buildUserTweetsFeatures(),
+    responsive_web_jetfuel_supplementary_frame_enabled: false,
+    rweb_cashtags_composer_attachment_enabled: false,
+    content_disclosure_ai_generated_indicator_enabled: false,
+    responsive_web_made_on_x_label_enabled: false,
+    responsive_web_nested_quote_preview_enabled: false,
+    rweb_cashtags_enabled: false,
+    x_elections_post_context_enabled: false,
+    rweb_conversational_replies_downvote_enabled: false,
+    rweb_sports_post_context_enabled: false,
+    content_disclosure_indicator_enabled: false,
+  });
+}
+
 export function buildUserTweetsFeatures(): Record<string, boolean> {
   return applyFeatureOverrides('userTweets', {
     rweb_video_screen_enabled: false,

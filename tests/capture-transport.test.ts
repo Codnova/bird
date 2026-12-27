@@ -51,12 +51,112 @@ const terminal = () =>
 const miss = () => new Response('missing', { status: 404 });
 const capture = { capturePage: true };
 const opId = (url: string) => new URL(url).pathname.split('/').at(-2);
+const replyPage = (id: string, older?: string) => {
+  const result = {
+    rest_id: id,
+    legacy: { full_text: 'reply', in_reply_to_status_id_str: '99', created_at: '2026-11-06T12:00:00.000Z' },
+    core: { user_results: { result: { rest_id: '100', legacy: { screen_name: 'fixture' } } } },
+  };
+  const entries: unknown[] = [{ entryId: `tweet-${id}`, content: { itemContent: { tweet_results: { result } } } }];
+  const instructions: unknown[] = [{ type: 'TimelineAddEntries', entries }];
+  if (older) {
+    entries.push({ content: { cursorType: 'Bottom', value: older } });
+  } else {
+    instructions.push({ type: 'TimelineTerminateTimeline', direction: 'Bottom' });
+  }
+  return Response.json({ data: { user: { result: { rest_id: '100', timeline: { timeline: { instructions } } } } } });
+};
 const scripts = Array.from(
   { length: 12 },
   (_, n) => `https://abs.twimg.com/responsive-web/client-web/mock${n}.js`,
 ).join(' ');
 
 describe('command-scoped capture transport', () => {
+  it('reuses the same Replies client across pages without replenishing its request budget', async () => {
+    vi.stubEnv('BIRD_CAPTURE_ATTEMPTS', '2');
+    const send = vi.fn(async (url: string) => {
+      const { cursor } = JSON.parse(new URL(url).searchParams.get('variables') ?? '{}');
+      return cursor === 'older' ? replyPage('501') : replyPage('502', 'older');
+    });
+    vi.stubGlobal('fetch', send);
+    const client = await freshClient();
+    const options = { ...capture, repliesOnly: true };
+    const first = await client.getUserTweetsPaged('100', 20, options);
+    expect(first).toMatchObject({ success: true, firstPage: true, replyPostIds: ['502'], nextCursor: 'older' });
+    expect(await client.getUserTweetsPaged('100', 20, { ...options, cursor: first.nextCursor })).toMatchObject({
+      success: true,
+      firstPage: false,
+      pageOutcome: 'terminal',
+      replyPostIds: ['501'],
+    });
+    expect((await client.getUserTweetsPaged('100', 20, options)).success).toBe(false);
+    expect(client.upstreamRequests).toBe(2);
+    expect(send.mock.calls.map(([url]) => opId(url))).toEqual([
+      QUERY_IDS.UserRepliesTimeline,
+      QUERY_IDS.UserRepliesTimeline,
+    ]);
+  });
+
+  it.each([
+    'SearchTimeline',
+    'UserRepliesTimeline',
+  ] as const)('keeps a proven %s ID across expiry, even after a manual refresh suggests a different ID', async (operation) => {
+    // Search is capped by the scheduler. Each Replies page is intrinsically one-shot.
+    vi.stubEnv('BIRD_CAPTURE_ATTEMPTS', operation === 'SearchTimeline' ? '1' : '8');
+    const old = new Date(Date.now() - 86400001).toISOString();
+    const send = vi.fn(async (url: string) => {
+      if (opId(url) !== 'known_winner') {
+        return miss();
+      }
+      return operation === 'SearchTimeline' ? terminal() : replyPage('502');
+    });
+    vi.stubGlobal('fetch', send);
+    for (const [id, at] of [
+      ['known_winner', old],
+      ['unverified', new Date().toISOString()],
+    ]) {
+      await writeFile(
+        cachePath,
+        JSON.stringify({
+          fetchedAt: at,
+          ttlMs: 86400000,
+          ids: { [operation]: id },
+          verified: { [operation]: 'known_winner' },
+          discovery: { pages: [], bundles: [] },
+        }),
+      );
+      const client = await freshClient();
+      const result =
+        operation === 'SearchTimeline'
+          ? await client.search('fixture', 20, capture)
+          : await client.getUserTweetsPaged('100', 20, { ...capture, repliesOnly: true });
+      expect(result.success).toBe(true);
+      expect(client.upstreamRequests).toBe(1);
+    }
+    expect(send.mock.calls.map(([url]) => opId(url))).toEqual(['known_winner', 'known_winner']);
+  });
+
+  it('can repair a second page on the same client without repeating the IDs attempted for that page', async () => {
+    const ids: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.includes('/SearchTimeline?')) {
+        const id = opId(url) ?? '';
+        ids.push(id);
+        return ids.length === 1 || id === 'recovered' ? terminal() : miss();
+      }
+      return url.startsWith('https://abs.twimg.com/')
+        ? new Response('e.exports={queryId:"recovered",operationName:"SearchTimeline"}')
+        : new Response(scripts);
+    });
+    const client = await freshClient();
+    expect((await client.search('first', 20, capture)).success).toBe(true);
+    expect((await client.search('second', 20, capture)).success).toBe(true);
+    expect(ids[0]).toBe(ids[1]);
+    expect(new Set(ids.slice(1)).size).toBe(ids.length - 1);
+    expect(ids.at(-1)).toBe('recovered');
+    expect(client.upstreamRequests).toBe(8);
+  });
+
   it('preserves a shipped choice, renews only the proven ID and reuses its winner', async () => {
     const expired = new Date(0).toISOString();
     await writeFile(
@@ -119,6 +219,34 @@ describe('command-scoped capture transport', () => {
     const second = await freshClient();
     expect((await second.search('fixture', 20, capture)).success).toBe(true);
     expect(second.upstreamRequests).toBe(1);
+  });
+
+  it.each([
+    ['404', miss],
+    ['rate limit', () => new Response('', { status: 429 })],
+    ['malformed result', () => Response.json({ data: {} })],
+  ] as const)('keeps the known ID after a discovery candidate returns %s', async (_, fail) => {
+    const snapshot = JSON.stringify({
+      fetchedAt: new Date().toISOString(),
+      ttlMs: 86400000,
+      ids: { SearchTimeline: QUERY_IDS.SearchTimeline, Likes: 'keep_this' },
+      discovery: { pages: [], bundles: [] },
+    });
+    await writeFile(cachePath, snapshot);
+    const send = vi.fn(async (url: string) => {
+      if (url.includes('/SearchTimeline?')) {
+        return opId(url) === 'candidate' ? fail() : miss();
+      }
+      return url.startsWith('https://abs.twimg.com/')
+        ? new Response('e.exports={queryId:"candidate",operationName:"SearchTimeline"}')
+        : new Response(scripts);
+    });
+    vi.stubGlobal('fetch', send);
+    const client = await freshClient();
+    expect((await client.search('fixture', 20, capture)).success).toBe(false);
+    expect(send.mock.calls.filter(([url]) => opId(url) === 'candidate')).toHaveLength(1);
+    expect(client.upstreamRequests).toBe(7);
+    expect(await readFile(cachePath, 'utf8')).toBe(snapshot);
   });
 
   it('applies a cooldown across fresh processes even when discovery is unsuccessful', async () => {
@@ -251,7 +379,7 @@ describe('command-scoped capture transport', () => {
 
   it('never scans post text for a verification message', async () => {
     vi.stubGlobal('fetch', async () =>
-      Response.json({ ...(await terminal().json()), description: 'Please verify your identity' }),
+      Response.json({ ...((await terminal().json()) as object), description: 'Please verify your identity' }),
     );
     const client = await freshClient();
     expect((await client.search('fixture', 20, capture)).success).toBe(true);

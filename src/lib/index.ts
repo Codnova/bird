@@ -29,3 +29,4 @@ export type {
   TweetResult,
   UploadMediaResult,
 } from './twitter-client-types.js';
+export type { UserTweetsFetchOptions, UserTweetsPaginationOptions } from './twitter-client-user-tweets.js';

@@ -82,8 +82,7 @@ export class CaptureTransport {
   private readonly deadline: number;
   private remaining: number;
   private readonly attempted = new Map<OperationName, Set<string>>();
-  private readonly initial = new Map<OperationName, string>();
-  private readonly cached = new Set<OperationName>();
+  private readonly pending = new Map<OperationName, string>();
 
   constructor(
     timeoutMs?: number,
@@ -131,35 +130,35 @@ export class CaptureTransport {
   }
 
   async candidates(operation: OperationName, alternatives: string[]) {
+    const pending = this.pending.get(operation);
+    if (pending) {
+      this.pending.delete(operation);
+      this.attempted.get(operation)?.add(pending);
+      return [pending];
+    }
     const info = await this.store.getSnapshotInfo();
     const id = info?.snapshot.ids[operation];
+    const winner = info?.snapshot.verified?.[operation];
     const age = info ? Date.now() - Date.parse(info.snapshot.updated?.[operation] ?? info.snapshot.fetchedAt) : NaN;
     const stale = !!info && !(age >= 0 && age <= info.snapshot.ttlMs);
+    // Profile comparisons are one-shot even with a larger process ceiling.
+    // A one-request read cannot recover if the shipped ID has already rotated.
+    const single = this.remaining === 1 || operation === 'UserRepliesTimeline' || operation === 'UserTweetsAndReplies';
     const candidates = new Set([
+      ...(winner && (single || !stale) ? [winner] : []),
       ...(id && !stale ? [id] : []),
       QUERY_IDS[operation],
+      ...(winner ? [winner] : []),
       ...(id && stale ? [id] : []),
       ...alternatives,
     ]);
-    const seen = this.attempted.get(operation) ?? new Set<string>();
-    this.attempted.set(operation, seen);
-    const next = [...candidates].filter((candidate) => !seen.has(candidate));
-    if (!this.initial.has(operation) && next.length) {
-      this.initial.set(operation, next[0]);
-    }
-    if (id) {
-      this.cached.add(operation);
-    }
-    for (const candidate of next) {
-      seen.add(candidate);
-    }
-    return next;
+    // Repair may only try a new ID for this page. A later page on the same
+    // client must be able to reuse the winner without resetting the budget.
+    this.attempted.set(operation, candidates);
+    return [...candidates];
   }
 
   async remember(operation: OperationName, id: string) {
-    if (id === this.initial.get(operation) && !this.cached.has(operation)) {
-      return;
-    }
     // Tests use fixture IDs. The production cache must never learn from them.
     if (process.env.NODE_ENV === 'test' && this.store === runtimeQueryIds) {
       return;
@@ -190,6 +189,9 @@ export class CaptureTransport {
       });
       const id = info?.snapshot.ids[operation];
       if (id && !this.attempted.get(operation)?.has(id)) {
+        // Only this command may try an unverified ID. The page reader calls
+        // remember() only after successful identity and response validation.
+        this.pending.set(operation, id);
         return undefined;
       }
     } catch (error) {

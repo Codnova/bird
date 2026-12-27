@@ -354,7 +354,15 @@ export type SearchResult = (
 ) & {
   pageOutcome?: PageOutcome;
   /** Distinguishes an experimental account page from the normal checkpoint stream. */
-  timelineVariant?: 'UserTweetsAndReplies';
+  timelineVariant?: 'UserTweetsAndReplies' | 'UserRepliesTimeline';
+  /** Author-matched replies, excluding pins, reposts and supplemental context. */
+  replyPostIds?: string[];
+  /** Unambiguous direct and focal replies in page order, excluding parent appearances. */
+  replyEntryIds?: string[];
+  /** Distinguish an initial Replies tab request from a continuation without exposing the cursor. */
+  firstPage?: boolean;
+  /** Fixed diagnostics for a failed optional profile request. Never contains a URL or body. */
+  profileFailure?: 'empty_404' | 'http_404' | 'query_rejected';
   /** Only an explicit bottom attests that the provider ended the timeline. */
   terminalEvidence?: 'bottom' | 'inferred';
   errorCode?: ErrorCode;

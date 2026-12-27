@@ -238,3 +238,130 @@ describe('scope of collection evidence', () => {
     });
   });
 });
+
+describe('dedicated Replies page evidence', () => {
+  const reply = (id: string, parent: unknown) => {
+    const entry = post(id);
+    Object.assign(entry.content.itemContent.tweet_results.result.legacy, { in_reply_to_status_id_str: parent });
+    return entry;
+  };
+  const read = (...entries: unknown[]) =>
+    captureTimelinePage([add(...entries), bottom], undefined, { quoteDepth: 1, replyAuthorId: '11' }, 'account');
+  const module = (child: ReturnType<typeof post>, promoted = false) => ({
+    entryId: 'profile-conversation-55',
+    content: {
+      entryType: 'TimelineTimelineModule',
+      displayType: 'VerticalConversation',
+      items: [
+        {
+          entryId: `profile-conversation-55-${child.entryId}`,
+          content: { ...child.content, ...(promoted ? { promotedMetadata: {} } : {}) },
+        },
+      ],
+    },
+  });
+  it.each([null, '88', 5, '51', 'invalid'])('rejects malformed and contradictory parents (%s)', (parent) => {
+    const result = read(reply('51', '44'), reply('51', parent), reply('52', '45'));
+    expect(result).toMatchObject({
+      success: false,
+      pageOutcome: 'invalid',
+      replyPostIds: ['52'],
+      tweets: [{ id: '52' }],
+    });
+    expect(result.nextCursor).toBeUndefined();
+  });
+  it('does not silently accept a self-reference or non-string parent when other replies are valid', () => {
+    const result = read(reply('51', '51'), reply('52', 100), reply('53', '11'));
+    expect(result).toMatchObject({
+      success: false,
+      pageOutcome: 'invalid',
+      replyPostIds: ['53'],
+      tweets: [{ id: '53' }],
+    });
+  });
+  it('deduplicates the same authored reply and isolates promoted conversation rows', () => {
+    const result = read(module(reply('51', '44')), reply('51', '44'), module(reply('52', '45'), true));
+    expect(result).toMatchObject({
+      success: true,
+      pageOutcome: 'terminal',
+      terminalEvidence: 'bottom',
+      replyPostIds: ['51'],
+      replyEntryIds: [],
+      contextPostIds: ['52'],
+    });
+    expect(result.tweets).toHaveLength(2);
+  });
+  it('keeps old self-replies and unknown module forms out of the chronological boundary', () => {
+    const thread = module(reply('55', '51'));
+    thread.content.items.unshift(module(reply('51', '42')).content.items[0]);
+    const unknown = module(reply('56', '43'));
+    unknown.entryId = 'generic-module-56';
+    const result = read(thread, reply('52', '45'), unknown);
+    expect(result).toMatchObject({
+      success: true,
+      replyPostIds: ['52', '51', '55', '56'],
+      replyEntryIds: ['55', '52'],
+    });
+    const conflicting = module(reply('55', '51'));
+    conflicting.content.items[0].entryId = 'profile-conversation-77-tweet-55';
+    expect(read(conflicting)).toMatchObject({ replyPostIds: ['55'], replyEntryIds: [] });
+    const parent = module(reply('55', '51'));
+    parent.content.items.push(module(reply('56', '55')).content.items[0]);
+    expect(read(parent)).toMatchObject({ replyPostIds: ['55', '56'], replyEntryIds: [] });
+  });
+  it('uses the required reply on a synthetic module only when metadata, roles and parent agree', () => {
+    const entry = (target = '51') => ({
+      entryId: 'profile-conversation-899',
+      content: {
+        entryType: 'TimelineTimelineModule',
+        displayType: 'VerticalConversation',
+        metadata: { conversationMetadata: { allTweetIds: ['51', '55'], enableDeduplication: true } },
+        items: [reply('51', '42'), reply('55', target)].map((r, i) => ({
+          item: r.content,
+          entryId: `profile-conversation-899-${r.entryId}`,
+          dispensable: i === 0,
+        })),
+      },
+    });
+    expect(read(entry())).toMatchObject({ replyPostIds: ['51', '55'], replyEntryIds: ['55'] });
+    expect(read(entry('72')).replyEntryIds).toEqual([]);
+    const conflicting = entry();
+    conflicting.content.metadata.conversationMetadata.allTweetIds.reverse();
+    const wrongKey = entry();
+    wrongKey.content.items[1].entryId = 'profile-conversation-900-tweet-55';
+    const ambiguous = entry();
+    ambiguous.content.items[0].dispensable = false;
+    const wrongRole = entry();
+    wrongRole.content.items[1].dispensable = true;
+    const hidden = entry();
+    Object.assign(hidden.content.items[0], { promotedMetadata: {} });
+    const malformed = module(reply('55', '51'));
+    Object.assign(malformed.content, { metadata: { conversationMetadata: null } });
+    for (const row of [conflicting, wrongKey, ambiguous, wrongRole, hidden, malformed]) {
+      expect(read(row).replyEntryIds).toEqual([]);
+    }
+  });
+  it('withholds repeated and mixed entry roles even if the reply itself is readable', () => {
+    const result = captureTimelinePage(
+      [
+        pin(reply('52', '45')),
+        add(reply('52', '45'), reply('53', '45'), reply('53', '45'), module(reply('55', '45')), reply('55', '45')),
+        bottom,
+      ],
+      undefined,
+      { quoteDepth: 1, replyAuthorId: '11' },
+      'account',
+    );
+    expect(result).toMatchObject({ success: true, replyPostIds: ['52', '53', '55'], replyEntryIds: [] });
+    expect(parse(add(reply('51', '44')), bottom)).not.toHaveProperty('replyEntryIds');
+  });
+  it('permits thread-only termination only with a verified reply and an explicit stop', () => {
+    const entry = module(reply('51', '44'));
+    expect(read(entry)).toMatchObject({ success: true, terminalEvidence: 'bottom', replyPostIds: ['51'] });
+    expect(read(module(post('51')))).toMatchObject({ success: false, replyPostIds: [] });
+    expect(parse(add(entry), bottom)).toMatchObject({ success: false });
+    expect(
+      captureTimelinePage([add(reply('51', '44'))], undefined, { quoteDepth: 1, replyAuthorId: '11' }, 'account'),
+    ).toMatchObject({ success: false });
+  });
+});

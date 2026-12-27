@@ -6,11 +6,16 @@ import {
   readHttpFailure,
   requiredReadFailure,
 } from './capture-page.js';
+import { readProfileTimeline } from './profile-timeline.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
-import { buildUserTweetsFeatures } from './twitter-client-features.js';
-import type { GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
-import { extractCursorFromInstructions, parseTweetsFromInstructions } from './twitter-client-utils.js';
+import { buildUserRepliesFeatures, buildUserTweetsFeatures } from './twitter-client-features.js';
+import type { SearchResult, TweetData } from './twitter-client-types.js';
+import {
+  extractCursorFromInstructions,
+  parseTweetsFromInstructions,
+  type TweetInstructions,
+} from './twitter-client-utils.js';
 
 const USER_ID = /^[1-9][0-9]{0,29}$/;
 
@@ -20,6 +25,8 @@ export interface UserTweetsFetchOptions extends CaptureOptions {
   includeRaw?: boolean;
   /** Probe a single replies-inclusive page with a capture-mode client. */
   includeReplies?: boolean;
+  /** Read the dedicated Replies tab, preserving conversation context separately. */
+  repliesOnly?: boolean;
 }
 
 /** Options for paginated user tweets fetch */
@@ -65,12 +72,16 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         return { success: false, error: `Invalid limit: ${limit}` };
       }
 
-      const { includeRaw = false, maxPages, pageDelayMs = 1000, includeReplies = false } = options;
-      if (includeReplies && (!options.capturePage || !this.captureTransport || !USER_ID.test(userId))) {
+      const { includeRaw = false, maxPages, pageDelayMs = 1000, includeReplies = false, repliesOnly = false } = options;
+      if (includeReplies && repliesOnly) {
+        return { success: false, error: 'Choose one account timeline variant' };
+      }
+      const comparison = repliesOnly || includeReplies;
+      if (comparison && (!options.capturePage || !this.captureTransport || !USER_ID.test(userId))) {
         return { success: false, error: 'Replies comparison requires capture mode and a numeric user ID' };
       }
-      const operation = includeReplies ? 'UserTweetsAndReplies' : 'UserTweets';
-      const features = buildUserTweetsFeatures();
+      const operation = repliesOnly ? 'UserRepliesTimeline' : includeReplies ? 'UserTweetsAndReplies' : 'UserTweets';
+      const features = repliesOnly ? buildUserRepliesFeatures() : buildUserTweetsFeatures();
       const pageSize = 20;
       const seen = new Set<string>();
       const tweets: TweetData[] = [];
@@ -85,7 +96,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         let lastError: string | undefined;
         let had404 = false;
         // A comparison consumes exactly one request, even when the cached ID has expired.
-        const queryIds = includeReplies
+        const queryIds = comparison
           ? (await this.readQueryIds(operation, [])).slice(0, 1)
           : await this.readQueryIds(operation, ['Wms1GvIiHXAPBaCr9KblaA']);
 
@@ -93,7 +104,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
           userId,
           count: pageCount,
           includePromotedContent: false, // Filter out ads
-          withQuickPromoteEligibilityTweetFields: true,
+          ...(repliesOnly ? { withCommunity: true } : { withQuickPromoteEligibilityTweetFields: true }),
           withVoice: true,
           ...(includeReplies ? { withCommunity: true, sortByMostLiked: false } : {}),
           ...(pageCursor ? { cursor: pageCursor } : {}),
@@ -120,11 +131,19 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
 
             if (options.capturePage && !response.ok) {
               const failure = await readHttpFailure(response);
+              if (comparison && failure.had404) {
+                const profileFailure: SearchResult['profileFailure'] = failure.compatibilityFailure
+                  ? 'query_rejected'
+                  : failure.emptyBody
+                    ? 'empty_404'
+                    : 'http_404';
+                return { ...failure, profileFailure };
+              }
               if (!failure.had404) {
                 return failure;
               }
               had404 = true;
-              lastError = `HTTP ${response.status}`;
+              lastError = failure.error;
               continue;
             }
 
@@ -154,65 +173,15 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
             }
 
             const data = (await response.json()) as {
-              data?: {
-                user?: {
-                  result?: {
-                    rest_id?: string;
-                    __typename?: string;
-                    timeline?: {
-                      timeline?: {
-                        instructions?: Array<{
-                          type?: string;
-                          entries?: Array<{
-                            content?: {
-                              itemContent?: {
-                                tweet_results?: {
-                                  result?: GraphqlTweetResult;
-                                };
-                              };
-                              item?: {
-                                itemContent?: {
-                                  tweet_results?: {
-                                    result?: GraphqlTweetResult;
-                                  };
-                                };
-                              };
-                              items?: Array<{
-                                item?: {
-                                  itemContent?: {
-                                    tweet_results?: {
-                                      result?: GraphqlTweetResult;
-                                    };
-                                  };
-                                };
-                                itemContent?: {
-                                  tweet_results?: {
-                                    result?: GraphqlTweetResult;
-                                  };
-                                };
-                                content?: {
-                                  itemContent?: {
-                                    tweet_results?: {
-                                      result?: GraphqlTweetResult;
-                                    };
-                                  };
-                                };
-                              }>;
-                              cursorType?: string;
-                              value?: string;
-                            };
-                          }>;
-                        }>;
-                      };
-                    };
-                  };
-                };
-              };
+              data?: { user?: { result?: { timeline?: { timeline?: { instructions?: TweetInstructions } } } } };
               errors?: Array<{ message: string }>;
             };
 
             if (options.capturePage) {
               const failure = requiredReadFailure(data.errors);
+              if (comparison && failure?.had404) {
+                return { ...failure, profileFailure: 'query_rejected' as const };
+              }
               if (failure?.had404 && this.captureTransport) {
                 had404 = true;
                 lastError = failure.error;
@@ -221,27 +190,20 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
               if (failure) {
                 return failure;
               } else {
-                if (data.data?.user?.result?.__typename === 'UserUnavailable') {
+                const profile = readProfileTimeline(data, operation, userId);
+                if (!profile.ok && profile.reason !== 'missing_instructions') {
+                  const unavailable = profile.reason === 'unavailable';
                   return {
                     success: false as const,
-                    error: 'User unavailable',
-                    errorCode: 'unavailable' as const,
-                    had404: false,
-                  };
-                }
-                const observedId = data.data?.user?.result?.rest_id;
-                if (observedId !== undefined && observedId !== userId) {
-                  return {
-                    success: false as const,
-                    error: 'Timeline account mismatch',
-                    errorCode: 'upstream' as const,
+                    error: unavailable ? 'User unavailable' : 'Timeline account mismatch',
+                    errorCode: unavailable ? ('unavailable' as const) : ('upstream' as const),
                     had404: false,
                   };
                 }
                 const captureResult = captureTimelinePage(
-                  data.data?.user?.result?.timeline?.timeline?.instructions,
+                  profile.ok ? profile.instructions : undefined,
                   pageCursor,
-                  { quoteDepth: this.quoteDepth, includeRaw },
+                  { quoteDepth: this.quoteDepth, includeRaw, ...(repliesOnly ? { replyAuthorId: userId } : {}) },
                   'account',
                   data.errors,
                   data,
@@ -292,7 +254,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         if (firstAttempt.success) {
           return firstAttempt;
         }
-        if (firstAttempt.had404 && !includeReplies) {
+        if (firstAttempt.had404 && !comparison) {
           const failure = await this.refreshReadQueryIds(operation);
           if (failure) {
             return failure;
@@ -316,7 +278,13 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         } else {
           result = { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
         }
-        return operation === 'UserTweetsAndReplies' ? { ...result, timelineVariant: operation } : result;
+        return operation === 'UserTweets'
+          ? result
+          : {
+              ...result,
+              timelineVariant: operation,
+              ...(repliesOnly ? { firstPage: !cursor } : {}),
+            };
       }
 
       while (tweets.length < limit) {
