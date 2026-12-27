@@ -489,6 +489,7 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
                   { quoteDepth: this.quoteDepth, includeRaw },
                   undefined,
                   data.errors,
+                  data,
                 );
                 if (captureResult.success) {
                   await this.captureTransport?.remember('ListLatestTweetsTimeline', queryId);

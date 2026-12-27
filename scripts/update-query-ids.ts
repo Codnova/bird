@@ -19,6 +19,7 @@ const TARGET_OPERATIONS = [
   'DeleteBookmark',
   'TweetDetail',
   'SearchTimeline',
+  'UserTweetsAndReplies',
   'Bookmarks',
   'BookmarkFolderTimeline',
   'Following',

@@ -216,6 +216,7 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
                   { quoteDepth: this.quoteDepth, includeRaw },
                   'search',
                   data.errors,
+                  data,
                 );
                 if (captureResult.success) {
                   await this.captureTransport?.remember('SearchTimeline', queryId);

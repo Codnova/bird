@@ -67,6 +67,7 @@ export function printCaptureResult(result: SearchResult, transport?: CaptureTran
   console.log(
     JSON.stringify({
       tweets: result.tweets ?? [],
+      ...(result.timelineVariant ? { timelineVariant: result.timelineVariant } : {}),
       ...(result.pinnedPostIds?.length ? { pinnedPostIds: result.pinnedPostIds } : {}),
       ...(result.contextPostIds?.length ? { contextPostIds: result.contextPostIds } : {}),
       ...(result.threadPostIds?.length ? { threadPostIds: result.threadPostIds } : {}),

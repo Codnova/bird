@@ -327,6 +327,8 @@ export type PageDiagnostic = {
   /** Empty search with an explicit stop and a cursor. Requires independent verification. */
   emptySearchBoundary?: true;
   rejectedRecordCount?: number;
+  /** Optional numeric structural witness for offline capture parser replay. */
+  structure?: number[];
 };
 
 export interface MembershipEntry {
@@ -351,6 +353,8 @@ export type SearchResult = (
     }
 ) & {
   pageOutcome?: PageOutcome;
+  /** Distinguishes an experimental account page from the normal checkpoint stream. */
+  timelineVariant?: 'UserTweetsAndReplies';
   /** Only an explicit bottom attests that the provider ended the timeline. */
   terminalEvidence?: 'bottom' | 'inferred';
   errorCode?: ErrorCode;

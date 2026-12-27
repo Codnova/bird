@@ -12,10 +12,14 @@ import { buildUserTweetsFeatures } from './twitter-client-features.js';
 import type { GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
 import { extractCursorFromInstructions, parseTweetsFromInstructions } from './twitter-client-utils.js';
 
+const USER_ID = /^[1-9][0-9]{0,29}$/;
+
 /** Options for user tweets fetch methods */
 export interface UserTweetsFetchOptions extends CaptureOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
+  /** Probe a single replies-inclusive page with a capture-mode client. */
+  includeReplies?: boolean;
 }
 
 /** Options for paginated user tweets fetch */
@@ -42,10 +46,6 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
       super(...args);
     }
 
-    private async getUserTweetsQueryIds(): Promise<string[]> {
-      return this.readQueryIds('UserTweets', ['Wms1GvIiHXAPBaCr9KblaA']);
-    }
-
     /**
      * Get tweets from a user's profile timeline (single page).
      */
@@ -65,7 +65,11 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         return { success: false, error: `Invalid limit: ${limit}` };
       }
 
-      const { includeRaw = false, maxPages, pageDelayMs = 1000 } = options;
+      const { includeRaw = false, maxPages, pageDelayMs = 1000, includeReplies = false } = options;
+      if (includeReplies && (!options.capturePage || !this.captureTransport || !USER_ID.test(userId))) {
+        return { success: false, error: 'Replies comparison requires capture mode and a numeric user ID' };
+      }
+      const operation = includeReplies ? 'UserTweetsAndReplies' : 'UserTweets';
       const features = buildUserTweetsFeatures();
       const pageSize = 20;
       const seen = new Set<string>();
@@ -80,7 +84,10 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
       const fetchPage = async (pageCount: number, pageCursor?: string) => {
         let lastError: string | undefined;
         let had404 = false;
-        const queryIds = await this.getUserTweetsQueryIds();
+        // A comparison consumes exactly one request, even when the cached ID has expired.
+        const queryIds = includeReplies
+          ? (await this.readQueryIds(operation, [])).slice(0, 1)
+          : await this.readQueryIds(operation, ['Wms1GvIiHXAPBaCr9KblaA']);
 
         const variables = {
           userId,
@@ -88,6 +95,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
           includePromotedContent: false, // Filter out ads
           withQuickPromoteEligibilityTweetFields: true,
           withVoice: true,
+          ...(includeReplies ? { withCommunity: true, sortByMostLiked: false } : {}),
           ...(pageCursor ? { cursor: pageCursor } : {}),
         };
 
@@ -102,7 +110,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         });
 
         for (const queryId of queryIds) {
-          const url = `${TWITTER_API_BASE}/${queryId}/UserTweets?${params.toString()}`;
+          const url = `${TWITTER_API_BASE}/${queryId}/${operation}?${params.toString()}`;
 
           try {
             const response = await this.fetchWithTimeout(url, {
@@ -236,9 +244,10 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
                   { quoteDepth: this.quoteDepth, includeRaw },
                   'account',
                   data.errors,
+                  data,
                 );
                 if (captureResult.success) {
-                  await this.captureTransport?.remember('UserTweets', queryId);
+                  await this.captureTransport?.remember(operation, queryId);
                 }
                 return {
                   success: true as const,
@@ -283,8 +292,8 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         if (firstAttempt.success) {
           return firstAttempt;
         }
-        if (firstAttempt.had404) {
-          const failure = await this.refreshReadQueryIds('UserTweets');
+        if (firstAttempt.had404 && !includeReplies) {
+          const failure = await this.refreshReadQueryIds(operation);
           if (failure) {
             return failure;
           }
@@ -299,13 +308,15 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
 
       if (options.capturePage) {
         const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        let result: SearchResult;
         if (!page.success) {
-          return captureReadFailure(page);
+          result = captureReadFailure(page);
+        } else if ('captureResult' in page && page.captureResult) {
+          result = page.captureResult;
+        } else {
+          result = { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
         }
-        if ('captureResult' in page && page.captureResult) {
-          return page.captureResult;
-        }
-        return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+        return operation === 'UserTweetsAndReplies' ? { ...result, timelineVariant: operation } : result;
       }
 
       while (tweets.length < limit) {

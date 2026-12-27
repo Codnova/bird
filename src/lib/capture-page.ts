@@ -1,3 +1,4 @@
+import { captureStructure } from './capture-structure.js';
 import type {
   ErrorCode,
   GraphqlTweetResult,
@@ -454,7 +455,9 @@ export function captureTimelinePage(
   options: ParseTweetsOptions,
   timeline?: 'likes' | 'bookmarks' | 'account' | 'search',
   errors: ReadError[] | boolean = false,
+  envelope?: unknown,
 ): SearchResult {
+  const optionalErrors = Array.isArray(errors) ? errors.length > 0 : errors;
   if (!Array.isArray(instructions) || instructions.length === 0) {
     return {
       success: false,
@@ -463,6 +466,7 @@ export function captureTimelinePage(
       errorCode: 'upstream',
       pageDiagnostic: {
         reason: Array.isArray(instructions) ? 'empty_instructions' : 'missing_instructions',
+        ...captureStructure(instructions, timeline, requestCursor, optionalErrors, envelope),
         instructionCount: 0,
         entryCount: 0,
         unknownEntryCount: 0,
@@ -470,7 +474,6 @@ export function captureTimelinePage(
       },
     };
   }
-  const optionalErrors = Array.isArray(errors) ? errors.length > 0 : errors;
   const unavailableLinked =
     Array.isArray(errors) && errors.length ? unavailableLinkedPosts(instructions, errors) : undefined;
   const membership = timeline === 'likes' || timeline === 'bookmarks';
@@ -488,6 +491,7 @@ export function captureTimelinePage(
   const unavailable = new Set<string>();
   const bottoms = new Set<string>();
   let malformed = false;
+  let malformedInstruction: unknown;
   let entryCount = 0;
   let unknownEntryCount = 0;
   let rejectedRecordCount = 0;
@@ -534,6 +538,9 @@ export function captureTimelinePage(
     entryCount++;
     const invalidEntry = () => {
       malformed = true;
+      malformedInstruction ??= pageEvidence
+        ? { type: 'TimelineAddEntries', entries: [entry] }
+        : { type: 'TimelinePinEntry', entry };
       unknownEntryCount++;
     };
     const item = record(entry);
@@ -670,6 +677,7 @@ export function captureTimelinePage(
   for (const value of instructions) {
     const instruction = record(value);
     if (!instruction) {
+      malformedInstruction ??= value;
       malformed = true;
       continue;
     }
@@ -684,10 +692,12 @@ export function captureTimelinePage(
       if (instruction.direction === 'Bottom') {
         terminateBottom = true;
       } else if (instruction.direction !== 'Top') {
+        malformedInstruction ??= value;
         malformed = true;
       }
     } else if (type !== 'TimelineClearCache') {
       // Unknown instructions may conceal posts or cursors. Never checkpoint past them.
+      malformedInstruction ??= value;
       malformed = true;
     }
   }
@@ -752,6 +762,7 @@ export function captureTimelinePage(
   };
   const diagnostic = (reason: PageDiagnostic['reason']): PageDiagnostic => ({
     reason,
+    ...captureStructure(instructions, timeline, requestCursor, optionalErrors, envelope, malformedInstruction),
     instructionCount: Math.min(instructions.length, 10_000),
     entryCount: Math.min(entryCount, 10_000),
     unknownEntryCount: Math.min(unknownEntryCount, 10_000),

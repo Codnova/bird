@@ -267,6 +267,7 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                 },
                 'likes',
                 data.errors,
+                data,
               );
               if (captureResult.success) {
                 await this.captureTransport?.remember('Likes', queryId);
@@ -505,6 +506,7 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                 { quoteDepth: this.quoteDepth, includeRaw },
                 'bookmarks',
                 data.errors,
+                data,
               );
               if (captureResult.success) {
                 await this.captureTransport?.remember('Bookmarks', queryId);
@@ -741,6 +743,7 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                   { quoteDepth: this.quoteDepth, includeRaw },
                   'bookmarks',
                   data.errors,
+                  data,
                 );
                 if (captureResult.success) {
                   await this.captureTransport?.remember('BookmarkFolderTimeline', queryId);

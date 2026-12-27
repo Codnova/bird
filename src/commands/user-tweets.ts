@@ -21,6 +21,10 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
     .option('--cursor <string>', 'Resume pagination from a cursor')
     .option('--user-id <id>', 'Use a previously resolved numeric account ID for --capture-page')
     .option('--capture-page', 'Fetch exactly one whole upstream page with explicit JSON outcome')
+    .option(
+      '--include-replies',
+      'Compare the replies timeline with one request (requires --capture-page and --user-id)',
+    )
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
     .addHelpText(
@@ -44,6 +48,7 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           delay?: string;
           cursor?: string;
           capturePage?: boolean;
+          includeReplies?: boolean;
           userId?: string;
           json?: boolean;
           jsonFull?: boolean;
@@ -71,6 +76,11 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
 
         if (cmdOpts.userId !== undefined && (!capturePage || !USER_ID.test(cmdOpts.userId))) {
           console.error(`${ctx.p('err')}--user-id requires --capture-page and a positive numeric ID.`);
+          process.exitCode = 2;
+          return;
+        }
+        if (cmdOpts.includeReplies && (!capturePage || !cmdOpts.userId)) {
+          console.error(`${ctx.p('err')}--include-replies requires --capture-page and --user-id.`);
           process.exitCode = 2;
           return;
         }
@@ -148,6 +158,7 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           cursor: cmdOpts.cursor,
           pageDelayMs,
           capturePage,
+          ...(cmdOpts.includeReplies ? { includeReplies: true } : {}),
         });
 
         if (capturePage) {
