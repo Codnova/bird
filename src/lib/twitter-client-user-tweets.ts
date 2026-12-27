@@ -1,5 +1,6 @@
 import {
   type CaptureOptions,
+  captureReadFailure,
   captureTimelinePage,
   classifyReadError,
   readHttpFailure,
@@ -290,12 +291,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
       if (options.capturePage) {
         const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
         if (!page.success) {
-          return {
-            success: false,
-            pageOutcome: 'invalid',
-            error: page.error,
-            errorCode: ('errorCode' in page ? page.errorCode : undefined) ?? classifyReadError(page.error),
-          };
+          return captureReadFailure(page);
         }
         if ('captureResult' in page && page.captureResult) {
           return page.captureResult;

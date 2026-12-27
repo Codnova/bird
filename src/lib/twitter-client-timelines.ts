@@ -1,5 +1,6 @@
 import {
   type CaptureOptions,
+  captureReadFailure,
   captureTimelinePage,
   classifyReadError,
   isQueryCompatibilityError,
@@ -41,16 +42,11 @@ export interface TwitterClientTimelineMethods {
 type Owner = NonNullable<SearchResult['owner']>;
 type MembershipPage =
   | { success: true; captureResult?: SearchResult }
-  | { success: false; error: string; errorCode?: ErrorCode };
+  | { success: false; error: string; errorCode?: ErrorCode; graphqlFailure?: true };
 
 function membershipResult(page: MembershipPage, owner: Owner): SearchResult {
   if (!page.success) {
-    return {
-      success: false,
-      pageOutcome: 'invalid',
-      error: page.error,
-      errorCode: page.errorCode ?? classifyReadError(page.error),
-    };
+    return captureReadFailure(page);
   }
   const result = page.captureResult;
   if (!result) {

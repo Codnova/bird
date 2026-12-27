@@ -72,7 +72,7 @@ export function printCaptureResult(result: SearchResult, transport?: CaptureTran
         ...captureMetrics(
           transport,
           result.pageDiagnostic?.reason ??
-            result.errorCode ??
+            (result.graphqlFailure && result.errorCode === 'upstream' ? 'graphql_error' : result.errorCode) ??
             (result.terminalEvidence === 'inferred' ? 'inferred' : result.pageOutcome),
         ),
         nextCursor: result.nextCursor ?? null,

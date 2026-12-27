@@ -355,6 +355,8 @@ export type SearchResult = (
   terminalEvidence?: 'bottom' | 'inferred';
   errorCode?: ErrorCode;
   pageDiagnostic?: PageDiagnostic;
+  /** Set for upstream GraphQL error envelopes. The CLI reports only a fixed category. */
+  graphqlFailure?: true;
   owner?: { id: string; handle: string };
   /** Direct chronological entries on an authenticated membership timeline. */
   membershipEntries?: MembershipEntry[];

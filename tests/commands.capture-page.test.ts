@@ -148,6 +148,7 @@ const cases = [
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   process.exitCode = undefined;
 });
@@ -299,6 +300,44 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
     });
     expect(raw).not.toContain('synthetic-private-content');
     expect(attempts).toBe(1);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    [
+      { code: 326, message: 'To protect our users, this account is temporarily locked. private-opaque' },
+      'verification_required',
+    ],
+    [
+      { code: '0', extensions: { code: 'ACCOUNT_CHALLENGE_REQUIRED' }, message: 'Query: Unspecified private-opaque' },
+      'verification_required',
+    ],
+    [{ code: 999, message: 'Unknown service failure private-opaque' }, 'upstream'],
+  ] as const)('classifies GraphQL errors without persisting the response body %#', async (error, expected) => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    let reads = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.includes('account/multi/list.json')) {
+        return Response.json(identity);
+      }
+      if (url.includes('/UserByScreenName?')) {
+        return Response.json({ data: profile });
+      }
+      reads++;
+      return Response.json({ errors: [error], data: wrap([terminal]) });
+    });
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json']);
+    const raw = stdout.mock.calls[0][0] as string;
+    expect(JSON.parse(raw)).toMatchObject({
+      errorCode: expected,
+      upstreamStatus: 200,
+      pageOutcome: 'invalid',
+      responseCategory: expected === 'upstream' ? 'graphql_error' : expected,
+    });
+    expect(raw).not.toContain('private-opaque');
+    expect(reads).toBe(1);
     expect(process.exitCode).toBe(1);
   });
 

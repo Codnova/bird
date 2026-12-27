@@ -1,4 +1,10 @@
-import { captureTimelinePage, classifyReadError, readHttpFailure, requiredReadFailure } from './capture-page.js';
+import {
+  captureReadFailure,
+  captureTimelinePage,
+  classifyReadError,
+  readHttpFailure,
+  requiredReadFailure,
+} from './capture-page.js';
 // ABOUTME: Mixin for Twitter Lists GraphQL operations.
 // ABOUTME: Provides methods to fetch user's owned lists, memberships, and list timelines.
 
@@ -512,12 +518,7 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
       if (options.capturePage) {
         const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
         if (!page.success) {
-          return {
-            success: false,
-            pageOutcome: 'invalid',
-            error: page.error,
-            errorCode: ('errorCode' in page ? page.errorCode : undefined) ?? classifyReadError(page.error),
-          };
+          return captureReadFailure(page);
         }
         if ('captureResult' in page && page.captureResult) {
           return page.captureResult;

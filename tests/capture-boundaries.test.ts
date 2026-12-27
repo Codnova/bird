@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { captureTimelinePage, readHttpFailure, requiredReadFailure } from '../src/lib/capture-page.js';
+import { captureTimelinePage, readErrorCode, readHttpFailure, requiredReadFailure } from '../src/lib/capture-page.js';
 
 const post = (id: string) => ({
   entryId: `tweet-${id}`,
@@ -76,5 +76,32 @@ describe('collection boundaries', () => {
     expect(requiredReadFailure(body.errors)?.had404).toBe(false);
     expect((await readHttpFailure(new Response('', { status: 404 }))).had404).toBe(true);
     expect((await readHttpFailure(Response.json(body, { status: 429 }))).errorCode).toBe('rate_limit');
+  });
+});
+
+describe('reader verification boundaries', () => {
+  it.each([
+    [{ code: '326', message: 'Complete the unlock steps at https://x.com/account/access' }, 'verification_required'],
+    [{ message: 'Please verify that you are human to continue' }, 'verification_required'],
+    [{ extensions: { code: 'captcha_required' } }, 'verification_required'],
+    [{ code: '326', message: 'Unknown query error' }, 'upstream'],
+    [{ code: 50, message: 'A private account is unavailable' }, 'unavailable'],
+    [{ message: 'Verification badges for this user are not available.' }, 'upstream'],
+    [{ code: 220, message: 'Access denied to this post' }, 'access_denied'],
+    [{ code: '88', message: 'Opaque' }, 'rate_limit'],
+    [{ extensions: { code: 89 } }, 'auth'],
+  ] as const)('classifies a challenge only with explicit evidence %#', (error, code) => {
+    expect(readErrorCode([error])).toBe(code);
+  });
+  it('prioritizes a signed-in challenge in an HTTP denial', async () => {
+    const response = Response.json(
+      { errors: [{ code: '326', message: 'This account is temporarily locked. private-content' }] },
+      { status: 403 },
+    );
+    expect(await readHttpFailure(response)).toMatchObject({
+      errorCode: 'verification_required',
+      error: 'HTTP 403',
+      had404: false,
+    });
   });
 });

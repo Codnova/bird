@@ -16,8 +16,8 @@ export interface CaptureOptions {
 
 export interface ReadError {
   message?: string;
-  code?: number;
-  extensions?: { code?: string };
+  code?: number | string;
+  extensions?: { code?: number | string };
   path?: unknown[];
 }
 
@@ -28,6 +28,16 @@ const RATE_LIMIT_ERROR = /\bHTTP 429\b|rate.limit|too many requests/i;
 const VERIFICATION_ERROR =
   /\b(?:your account (?:has been |is )(?:temporarily )?locked|your account requires verification|(?:please |must |need to )verify your (?:account|identity)|account verification (?:is )?required|challenge required)\b/i;
 
+// Only explicit directions for the signed-in reader qualify. A generic
+// failure, a protected target or discussion of account verification does not.
+const ACCOUNT_LOCK =
+  /\b(?:this account (?:has been|is) (?:temporarily )?locked|account (?:lock|challenge)|(?:twitter|x)\.com\/account\/access)\b/i;
+const ACCESS_CHALLENGE =
+  /\b(?:verify (?:that )?you(?:'re|’re| are) (?:a )?human(?: to continue)?|(?:please |must |need to )?complete (?:the |this |a )?(?:security|verification|captcha) (?:challenge|check) to (?:continue|unlock|regain access)|(?:unlock|restore access to) your account (?:by |at |on |to )|your account (?:is|has been) (?:temporarily )?restricted[. ]+(?:please )?(?:verify|confirm))\b/i;
+function verificationPrompt(message: string) {
+  return VERIFICATION_ERROR.test(message) || ACCESS_CHALLENGE.test(message);
+}
+
 const AUTH_ERROR =
   /\bHTTP 401\b|missing required credentials|not authenticated|invalid or expired token|could not authenticate|authentication required|login required|\bunauthorized\b/i;
 
@@ -37,7 +47,7 @@ const UNAVAILABLE_ERROR =
   /user (?:@\S+ )?(?:not found|has been suspended|unavailable)|account (?:not found|suspended)/i;
 
 export function classifyReadError(error: string, status?: number): ErrorCode {
-  if (VERIFICATION_ERROR.test(error)) {
+  if (verificationPrompt(error)) {
     return 'verification_required';
   }
   if (status === 429) {
@@ -73,24 +83,48 @@ export function isQueryCompatibilityError(errors: ReadError[]): boolean {
   );
 }
 
+// A GraphQL response can carry an outer code and a more specific nested
+// code together. Do not let the first generic code hide a login challenge.
 export function readErrorCode(errors: ReadError[]): ErrorCode {
-  if (errors.some((error) => VERIFICATION_ERROR.test(error?.message ?? ''))) {
+  const codes = new Set<string>();
+  for (const error of errors) {
+    const message = typeof error?.message === 'string' ? error.message : '';
+    if (verificationPrompt(message)) {
+      return 'verification_required';
+    }
+    for (const value of [error?.code, error?.extensions?.code]) {
+      if (typeof value !== 'number' && typeof value !== 'string') {
+        continue;
+      }
+      const code = String(value).trim().toUpperCase();
+      if (code === '326' && ACCOUNT_LOCK.test(message)) {
+        return 'verification_required';
+      }
+      codes.add(code);
+    }
+  }
+  const has = (...values: string[]) => values.some((value) => codes.has(value));
+  if (
+    has(
+      'ACCOUNT_VERIFICATION_REQUIRED',
+      'CHALLENGE_REQUIRED',
+      'LOGIN_CHALLENGE_REQUIRED',
+      'ACCOUNT_CHALLENGE_REQUIRED',
+      'CAPTCHA_REQUIRED',
+    )
+  ) {
     return 'verification_required';
   }
-  const codes = errors.map((error) => error?.code ?? error?.extensions?.code);
-  if (codes.some((code) => code === 'ACCOUNT_VERIFICATION_REQUIRED' || code === 'CHALLENGE_REQUIRED')) {
-    return 'verification_required';
-  }
-  if (codes.some((code) => code === 88 || code === 'RATE_LIMITED')) {
+  if (has('88', 'RATE_LIMITED')) {
     return 'rate_limit';
   }
-  if (codes.some((code) => code === 32 || code === 89 || code === 215 || code === 'UNAUTHENTICATED')) {
+  if (has('32', '89', '215', 'UNAUTHENTICATED')) {
     return 'auth';
   }
-  if (codes.some((code) => code === 220 || code === 'FORBIDDEN')) {
+  if (has('220', 'FORBIDDEN')) {
     return 'access_denied';
   }
-  if (codes.some((code) => code === 50 || code === 63)) {
+  if (has('50', '63')) {
     return 'unavailable';
   }
   return classifyReadError(errors.map((error) => error?.message).join(', '));
@@ -198,11 +232,28 @@ export function requiredReadFailure(errors: ReadError[] | undefined) {
   return {
     success: false as const,
     error: errors.map((error) => error?.message).join(', '),
+    graphqlFailure: true as const,
     errorCode,
     had404:
       errorCode === 'upstream' &&
       !errors.some((e) => CURSOR_REJECTED.test(e?.message ?? '')) &&
       isQueryCompatibilityError(errors),
+  };
+}
+
+// Keep just the failure origin for diagnostics. CLI output is restricted to
+// fixed categories and sanitized messages, even on a GraphQL HTTP 200.
+export function captureReadFailure(page: {
+  error: string;
+  errorCode?: ErrorCode;
+  graphqlFailure?: true;
+}): SearchResult {
+  return {
+    success: false,
+    pageOutcome: 'invalid',
+    error: page.error,
+    errorCode: page.errorCode ?? classifyReadError(page.error),
+    ...(page.graphqlFailure ? { graphqlFailure: true } : {}),
   };
 }
 
