@@ -190,6 +190,69 @@ function buildProgram() {
   return program;
 }
 
+it('serializes a replacement stop as a versioned diagnostic without leaking search cursors or retrying', async () => {
+  vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+  vi.stubEnv('BIRD_CAPTURE_SHAPES', '1');
+  const instructions = [
+    ...(['Top', 'Bottom'] as const).map((role) => ({
+      type: 'TimelineReplaceEntry',
+      entryIdToReplace: `cursor-${role.toLowerCase()}-private-target`,
+      entry: {
+        entryId: `cursor-${role.toLowerCase()}-private-id`,
+        content: {
+          __typename: 'TimelineTimelineCursor',
+          entryType: 'TimelineTimelineCursor',
+          cursorType: role,
+          value: `private-${role}`,
+        },
+      },
+    })),
+    terminal,
+  ];
+  const upstream = vi.fn(async () =>
+    Response.json({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions } } } } }),
+  );
+  vi.stubGlobal('fetch', upstream);
+  const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await buildProgram().parseAsync([
+    'node',
+    'bird',
+    'search',
+    'from:fixture',
+    '--capture-page',
+    '--json-full',
+    '--cursor',
+    'private-request',
+  ]);
+  expect(upstream).toHaveBeenCalledTimes(1);
+  expect(process.exitCode).toBe(1);
+  expect(stdout).toHaveBeenCalledTimes(1);
+  const raw = stdout.mock.calls[0][0] as string;
+  const result = JSON.parse(raw);
+  expect(raw).not.toContain('private-');
+  expect(result).toMatchObject({
+    tweets: [],
+    pageOutcome: 'invalid',
+    nextCursor: null,
+    errorCode: 'upstream',
+    responseCategory: 'conflicting_cursors',
+    upstreamRequests: 1,
+    upstreamStatus: 200,
+    upstreamMeasurementComplete: true,
+    pageDiagnostic: {
+      reason: 'conflicting_cursors',
+      instructionCount: 3,
+      entryCount: 2,
+      unknownEntryCount: 0,
+      bottomCursorCount: 1,
+      emptySearchBoundary: true,
+      searchBoundary: 'replace_stop_v1',
+    },
+  });
+  expect(result.pageDiagnostic.structure.every(Number.isInteger)).toBe(true);
+  expect(result.terminalEvidence).toBeUndefined();
+});
+
 describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
   const membership = name === 'bookmarks' || name === 'likes';
   it.each(cases)('$name page result', async (fixture) => {

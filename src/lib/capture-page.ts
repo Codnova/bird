@@ -517,6 +517,73 @@ function isFollowSuggestions(entryId: unknown, content: Record<string, unknown>)
   );
 }
 
+const TOKEN_WHITESPACE = /\s/;
+function cursorToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !TOKEN_WHITESPACE.test(value);
+}
+
+function cursorRole(id: unknown) {
+  if (typeof id === 'string') {
+    if (id.startsWith('cursor-bottom')) {
+      return 'Bottom';
+    }
+    if (id.startsWith('cursor-top')) {
+      return 'Top';
+    }
+  }
+  return undefined;
+}
+
+// Keep the old two-entry hint separate from the specific three-instruction
+// continuation response. No cursor text, target ID or user data leaves here.
+// The caller has already rejected errors, malformed entries and mixed roles.
+function searchStop(instructions: unknown[], requestCursor: string | undefined) {
+  const end = record(instructions.at(-1));
+  if (end?.type !== 'TimelineTerminateTimeline' || end.direction !== 'Bottom') {
+    return {};
+  }
+  const first = record(instructions[0]);
+  const second = record(instructions[1]);
+  const added =
+    instructions.length === 2 && first?.type === 'TimelineAddEntries' && Array.isArray(first.entries)
+      ? first.entries
+      : undefined;
+  const replaced =
+    instructions.length === 3 && first?.type === 'TimelineReplaceEntry' && second?.type === 'TimelineReplaceEntry';
+  if (!added && !replaced) {
+    return {};
+  }
+  const entries = added ?? [first?.entry, second?.entry];
+  const top = record(entries[0]);
+  const bottom = record(entries[1]);
+  const newer = record(top?.content);
+  const older = record(bottom?.content);
+  if (
+    newer?.cursorType !== 'Top' ||
+    older?.cursorType !== 'Bottom' ||
+    newer.value === requestCursor ||
+    older.value === requestCursor ||
+    newer.value === older.value
+  ) {
+    return {};
+  }
+  if (added) {
+    return { emptySearchBoundary: true as const };
+  }
+  if (
+    !cursorToken(requestCursor) ||
+    !cursorToken(top?.entryId) ||
+    !cursorToken(bottom?.entryId) ||
+    newer.entryType !== 'TimelineTimelineCursor' ||
+    newer.__typename !== 'TimelineTimelineCursor' ||
+    older.entryType !== 'TimelineTimelineCursor' ||
+    older.__typename !== 'TimelineTimelineCursor'
+  ) {
+    return {};
+  }
+  return { emptySearchBoundary: true as const, searchBoundary: 'replace_stop_v1' as const };
+}
+
 /** Strict capture parsing deliberately fails closed on an unrecognized timeline envelope or instruction. */
 export function captureTimelinePage(
   instructions: unknown,
@@ -566,13 +633,14 @@ export function captureTimelinePage(
   const replyPositions = new Map<string, boolean>();
   const unavailable = new Set<string>();
   const bottoms = new Set<string>();
-  let malformed = false;
+  const cursorIds = new Map<string, 'Top' | 'Bottom'>();
+  let topValue: string | undefined;
+  let malformed = requestCursor !== undefined && !cursorToken(requestCursor);
   let malformedInstruction: unknown;
   let entryCount = 0;
   let unknownEntryCount = 0;
   let rejectedRecordCount = 0;
   let terminateBottom = false;
-  let topCount = 0;
   const visitTweetItem = (value: unknown, role: EntryRole, expectedId?: string, focal = false): boolean => {
     const item = record(value);
     const result = record(record(item?.tweet_results)?.result);
@@ -639,7 +707,7 @@ export function captureTimelinePage(
     candidates.push({ tweet, identities, role: resolvedRole });
     return true;
   };
-  const visitEntry = (entry: unknown, pageEvidence: boolean) => {
+  const visitEntry = (entry: unknown, pageEvidence: boolean, replacementTarget?: unknown) => {
     entryCount++;
     const invalidEntry = () => {
       malformed = true;
@@ -654,35 +722,46 @@ export function captureTimelinePage(
       invalidEntry();
       return;
     }
-    const bottomEntry = typeof item?.entryId === 'string' && item.entryId.startsWith('cursor-bottom');
-    // A pin cannot supply pagination evidence. Never silently skip a post
-    // attached to something claiming to be a cursor.
-    if (bottomEntry || content.cursorType !== undefined) {
+    const idRole = cursorRole(item?.entryId);
+    const targetRole = cursorRole(replacementTarget);
+    // A pin cannot supply pagination evidence. Only a legacy bottom entry
+    // can imply its role. An explicit role must agree with both entry IDs.
+    if (idRole || targetRole || content.cursorType !== undefined) {
+      const role = content.cursorType === undefined && idRole === 'Bottom' ? idRole : content.cursorType;
       if (
         !pageEvidence ||
+        (role !== 'Top' && role !== 'Bottom') ||
+        (idRole && role !== idRole) ||
+        (targetRole && role !== targetRole) ||
+        (content.cursor_type !== undefined && content.cursor_type !== role.toUpperCase()) ||
+        (content.entryType !== undefined && content.entryType !== 'TimelineTimelineCursor') ||
+        (content.__typename !== undefined && content.__typename !== 'TimelineTimelineCursor') ||
         content.itemContent !== undefined ||
         content.items !== undefined ||
         content.item !== undefined ||
-        (content.cursorType !== undefined && content.cursorType !== 'Top' && content.cursorType !== 'Bottom')
+        content.tweet_results !== undefined ||
+        !cursorToken(content.value)
       ) {
         invalidEntry();
         return;
       }
-    }
-    if (content.cursorType === 'Bottom' || bottomEntry) {
-      if (
-        typeof content.value === 'string' &&
-        content.value.length > 0 &&
-        (content.cursorType === 'Bottom' || content.cursorType === undefined)
-      ) {
+      for (const id of [item?.entryId, replacementTarget]) {
+        if (id === undefined) {
+          continue;
+        }
+        if (!cursorToken(id) || id.startsWith('tweet-') || (cursorIds.has(id) && cursorIds.get(id) !== role)) {
+          invalidEntry();
+          return;
+        }
+        cursorIds.set(id, role);
+      }
+      if (role === 'Bottom' && !bottoms.has(content.value) && content.value !== topValue) {
         bottoms.add(content.value);
+      } else if (role === 'Top' && topValue === undefined && !bottoms.has(content.value)) {
+        topValue = content.value;
       } else {
         invalidEntry();
       }
-      return;
-    }
-    if (content.cursorType === 'Top' && typeof content.value === 'string' && content.value.length > 0) {
-      topCount++;
       return;
     }
     if (content.itemContent !== undefined) {
@@ -812,7 +891,7 @@ export function captureTimelinePage(
     // A cursor or tweet shape we do not understand could hide records or continuation.
     invalidEntry();
   };
-  for (const value of instructions) {
+  for (const [position, value] of instructions.entries()) {
     const instruction = record(value);
     if (!instruction) {
       malformedInstruction ??= value;
@@ -820,21 +899,34 @@ export function captureTimelinePage(
       continue;
     }
     const { type } = instruction;
+    if (
+      (instruction.entry !== undefined && type !== 'TimelineReplaceEntry' && type !== 'TimelinePinEntry') ||
+      (instruction.entries !== undefined && type !== undefined && type !== 'TimelineAddEntries') ||
+      (instruction.entryIdToReplace !== undefined && type !== 'TimelineReplaceEntry')
+    ) {
+      malformedInstruction ??= value;
+      malformed = true;
+    }
     if ((type === undefined || type === 'TimelineAddEntries') && Array.isArray(instruction.entries)) {
       for (const entry of instruction.entries) {
         visitEntry(entry, true);
       }
     } else if (type === 'TimelineReplaceEntry' || type === 'TimelinePinEntry') {
-      visitEntry(instruction.entry, type === 'TimelineReplaceEntry');
+      visitEntry(instruction.entry, type === 'TimelineReplaceEntry', instruction.entryIdToReplace);
     } else if (type === 'TimelineTerminateTimeline') {
       if (instruction.direction === 'Bottom') {
+        if (terminateBottom) {
+          malformedInstruction ??= value;
+          malformed = true;
+        }
         terminateBottom = true;
       } else if (instruction.direction !== 'Top') {
         malformedInstruction ??= value;
         malformed = true;
       }
-    } else if (type !== 'TimelineClearCache') {
-      // Unknown instructions may conceal posts or cursors. Never checkpoint past them.
+    } else if (type !== 'TimelineClearCache' || position !== 0) {
+      // A leading clear is common. A later reset makes all earlier cursor
+      // evidence ambiguous, including a previous explicit bottom stop.
       malformedInstruction ??= value;
       malformed = true;
     }
@@ -931,11 +1023,11 @@ export function captureTimelinePage(
     !optionalErrors &&
     !rejectedRecordCount &&
     terminateBottom &&
-    topCount === 1 &&
+    topValue !== undefined &&
     bottoms.size === 1 &&
     entryCount === 2 &&
     !candidates.length
-      ? { emptySearchBoundary: true as const }
+      ? searchStop(instructions, requestCursor)
       : {}),
     ...(rejectedRecordCount ? { rejectedRecordCount: Math.min(rejectedRecordCount, 10_000) } : {}),
   });

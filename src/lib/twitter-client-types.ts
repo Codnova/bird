@@ -326,6 +326,8 @@ export type PageDiagnostic = {
   bottomCursorCount: number;
   /** Empty search with an explicit stop and a cursor. Requires independent verification. */
   emptySearchBoundary?: true;
+  /** Strict structural clue only. Never a verified end or a continuation. */
+  searchBoundary?: 'replace_stop_v1';
   rejectedRecordCount?: number;
   /** Optional numeric structural witness for offline capture parser replay. */
   structure?: number[];

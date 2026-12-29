@@ -81,9 +81,14 @@ export function printCaptureResult(result: SearchResult, transport?: CaptureTran
           (result.graphqlFailure && result.errorCode === 'upstream' ? 'graphql_error' : result.errorCode) ??
           (result.terminalEvidence === 'inferred' ? 'inferred' : result.pageOutcome),
       ),
-      nextCursor: result.nextCursor ?? null,
+      // A diagnostic may describe contradictory instructions. Never
+      // serialize a continuation or terminal proof on an invalid result.
+      nextCursor:
+        result.pageOutcome === 'continuation' || result.pageOutcome === 'stalled' ? (result.nextCursor ?? null) : null,
       pageOutcome: result.pageOutcome ?? 'invalid',
-      ...(result.terminalEvidence ? { terminalEvidence: result.terminalEvidence } : {}),
+      ...(result.pageOutcome === 'terminal' && result.terminalEvidence
+        ? { terminalEvidence: result.terminalEvidence }
+        : {}),
       ...(result.owner ? { owner: result.owner } : {}),
       ...(result.membershipEntries ? { membershipEntries: result.membershipEntries } : {}),
       ...(result.contextTweets?.length ? { contextTweets: result.contextTweets } : {}),

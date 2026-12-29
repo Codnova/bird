@@ -79,6 +79,111 @@ describe('collection boundaries', () => {
   });
 });
 
+describe('replacement search boundaries', () => {
+  const cursor = (cursorType: 'Top' | 'Bottom', value: string, entryId = `cursor-${cursorType.toLowerCase()}`) => ({
+    entryId,
+    content: { cursorType, value, entryType: 'TimelineTimelineCursor', __typename: 'TimelineTimelineCursor' },
+  });
+  const replace = (entry: unknown, entryIdToReplace?: string) => ({
+    type: 'TimelineReplaceEntry',
+    entry,
+    entryIdToReplace,
+  });
+  const top = cursor('Top', 'private-newer');
+  const next = cursor('Bottom', 'private-older');
+  const pair = [replace(top, 'cursor-top-old'), replace(next, 'cursor-bottom-old')];
+  const shape = [...pair, bottom];
+  const clear = { type: 'TimelineClearCache' };
+  const search = (input: unknown[], request = 'private-previous') =>
+    captureTimelinePage(input, request, { quoteDepth: 0 }, 'search');
+
+  it('distinguishes an empty stop on a continuation from a generic conflict without leaking opaque tokens', () => {
+    const page = search(shape);
+    expect(page).toMatchObject({
+      success: false,
+      pageOutcome: 'invalid',
+      tweets: [],
+      pageDiagnostic: {
+        reason: 'conflicting_cursors',
+        emptySearchBoundary: true,
+        searchBoundary: 'replace_stop_v1',
+        instructionCount: 3,
+        entryCount: 2,
+        bottomCursorCount: 1,
+        unknownEntryCount: 0,
+      },
+    });
+    expect(JSON.stringify(page)).not.toContain('private-');
+    expect(page.terminalEvidence).toBeUndefined();
+    expect(page.nextCursor).toBeUndefined();
+    const added = search([add(top, next), bottom]);
+    expect(added.pageDiagnostic?.emptySearchBoundary).toBe(true);
+    expect(added.pageDiagnostic?.searchBoundary).toBeUndefined();
+    expect(search(pair)).toMatchObject({ success: true, pageOutcome: 'continuation', nextCursor: 'private-older' });
+    expect(search([clear, add(post('11'), next)])).toMatchObject({ success: true, pageOutcome: 'continuation' });
+    expect(search([replace(top), replace(cursor('Bottom', 'private-previous'))])).toMatchObject({
+      pageOutcome: 'stalled',
+    });
+  });
+
+  it('never extends the classification to a different operation, missing request, errors or partial evidence', () => {
+    for (const page of [
+      ...(['account', 'bookmarks', 'likes', undefined] as const).map((timeline) =>
+        captureTimelinePage(shape, 'prior', { quoteDepth: 0 }, timeline),
+      ),
+      captureTimelinePage(shape, undefined, { quoteDepth: 0 }, 'search'),
+      captureTimelinePage(shape, 'prior', { quoteDepth: 0 }, 'search', [{ message: 'private-error' }]),
+      search(shape, ' '),
+      search(shape, top.content.value),
+      search(shape, next.content.value),
+      search([replace(next), replace(top), bottom]),
+      search([replace(top), bottom, replace(next)]),
+      search([replace({ content: top.content }), replace(next), bottom]),
+      search([replace(top), replace({ ...next, content: { cursorType: 'Bottom', value: 'private-next' } }), bottom]),
+      search([clear, ...shape]),
+      search([add(post('22')), ...shape]),
+    ]) {
+      expect(page.pageOutcome).toBe('invalid');
+      expect(page.pageDiagnostic?.searchBoundary).toBeUndefined();
+      expect(page.pageDiagnostic?.emptySearchBoundary).toBeUndefined();
+      expect(page.nextCursor).toBeUndefined();
+      expect(page.terminalEvidence).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ['whitespace only', [replace(cursor('Bottom', ' 	'))]],
+    ['internal whitespace', [replace(cursor('Top', 'bad cursor')), replace(next)]],
+    ['contradictory roles', [replace(top), replace(cursor('Bottom', 'older', top.entryId))]],
+    ['same unnamed role ID', [replace(cursor('Top', 'newer', 'other')), replace(cursor('Bottom', 'older', 'other'))]],
+    ['target role clash', [replace(next, 'cursor-top-2')]],
+    ['shared replacement target', [replace(top, 'old'), replace(next, 'old')]],
+    ['tweet as target', [replace(next, 'tweet-22')]],
+    ['null explicit role', [replace({ ...next, content: { ...next.content, cursorType: null } })]],
+    ['mixed instruction', [{ ...replace(next), entries: [post('22')] }]],
+    [
+      'conflicting content type',
+      [replace({ ...next, content: { ...next.content, entryType: 'TimelineTimelineItem' } })],
+    ],
+    ['ambiguous alias', [replace({ ...next, content: { ...next.content, cursor_type: 'TOP' } })]],
+    ['identical cursor tokens', [replace(top), replace(cursor('Bottom', top.content.value))]],
+    ['repeated bottom', [replace(next), replace(next)]],
+    ['repeated stop', [bottom, bottom]],
+    ['reset after entries', [replace(next), clear, bottom]],
+    ['reset after stop', [bottom, clear]],
+    ['stale cursor after replacement', [add(next), replace(cursor('Bottom', 'different'), 'cursor-bottom')]],
+  ] as const)('rejects %s without dropping independent observations', (_, instructions) => {
+    for (const page of [search([add(post('11')), ...instructions]), search([...instructions, bottom])]) {
+      expect(page.pageOutcome).toBe('invalid');
+      expect(page.pageDiagnostic?.emptySearchBoundary).toBeUndefined();
+      expect(page.pageDiagnostic?.searchBoundary).toBeUndefined();
+      expect(page.terminalEvidence).toBeUndefined();
+      expect(page.nextCursor).toBeUndefined();
+    }
+    expect(search([add(post('11')), ...instructions]).tweets?.map((t) => t.id)).toEqual(['11']);
+  });
+});
+
 describe('reader verification boundaries', () => {
   it.each([
     [{ code: '326', message: 'Complete the unlock steps at https://x.com/account/access' }, 'verification_required'],

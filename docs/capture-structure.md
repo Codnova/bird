@@ -25,6 +25,22 @@ The script runs the current parser against synthetic data and prints its
 classification and post count. It requires no credentials and never contacts X.
 It rejects malformed tokens, unsupported versions and inputs over 2 MiB.
 
+## Interpret an empty search boundary
+
+The optional `pageDiagnostic.searchBoundary` value `replace_stop_v1` is a
+diagnostic for a continued search. Bird saw exactly a top cursor replacement,
+a bottom cursor replacement and a bottom stop, in order. Both entries had
+explicit timeline cursor types. The top, bottom and incoming values were
+distinct. No posts or optional errors were present. Bird also returns the
+legacy `emptySearchBoundary` hint. An added pair of cursors can carry the
+legacy hint alone.
+
+These results remain invalid, with a null continuation and no terminal proof.
+Keep measurements for different versions separate. Version 1 structural
+samples omit replacement targets and some entry identifiers. Replaying an old
+sample cannot prove the original values or retroactively qualify that sample
+for a new diagnostic version.
+
 ## Privacy and limits
 
 - Version 1 uses up to 2,048 integers in the range 0–2,048. Its first five

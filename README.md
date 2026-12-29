@@ -309,7 +309,9 @@ Add `--replies-only` to read the [dedicated Replies tab](docs/account-replies.md
 
 List capture disables the optional translation lookup that can fail an entire page. On account, List and search pages, posts encountered only as pins appear in the optional `pinnedPostIds` array. Keep the content and exclude those IDs from chronological progress. A post that also appears as an ordinary entry on the same page remains chronological.
 
-Search can return an explicit bottom stop alongside a bottom cursor. For a clean, empty pair of top and bottom cursor entries, Bird reports `pageDiagnostic.emptySearchBoundary: true` alongside `conflicting_cursors`. The page stays invalid. An archive can use this hint to start a separate, narrower search with known overlap. No cursor from the conflicting page is usable.
+Search can return an explicit bottom stop alongside a bottom cursor. Bird reports `conflicting_cursors`, exits nonzero and withholds both the cursor and terminal evidence. An empty pair of added cursors may carry the legacy `pageDiagnostic.emptySearchBoundary` hint. A continued search with exactly two cursor replacements in top-to-bottom order followed by a bottom stop can also carry `pageDiagnostic.searchBoundary` set to `replace_stop_v1`. This identifies a specific response shape for measuring retries. It never establishes date coverage, absence of posts, or permission to remove saved data.
+
+Only a recognized cursor pair with distinct values and roles can identify that replacement pattern. Blank values, conflicting roles, mixed records, repeated stops and mid-page cache resets invalidate pagination. Keep any independently parsed posts. Treat absent or unfamiliar diagnostic versions conservatively. See the [offline replay guide](docs/capture-structure.md) for the limits of structural samples.
 
 With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when available. It counts actual fetch starts, including owner checks, handle lookups, compatibility attempts and automatic operation discovery. An interrupted process may exit without reporting its count.
 

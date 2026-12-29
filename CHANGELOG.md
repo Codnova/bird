@@ -2,6 +2,8 @@
 
 ## Unreleased — Codnova fork
 
+- Distinguish the empty replacement-and-stop search response with `pageDiagnostic.searchBoundary` set to `replace_stop_v1`. Keep conflicting results invalid. Reject malformed cursor roles, blank tokens, duplicate stops and resets that could leave stale pagination evidence.
+
 - Add a single-request, metered `whoami --capture-page` for recovery checks. Stop capture retries and discovery when the provider requests a wait, and keep the deadline for the scheduler.
 
 - Identify empty search pages with conflicting end signals so archive clients can verify the boundary independently. Keep the page invalid and withhold its cursors.
