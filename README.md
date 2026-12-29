@@ -198,7 +198,7 @@ Fields:
 - `bird following [--user <userId>] [-n count] [--cursor string] [--all] [--max-pages n] [--json]` — list users that you (or another user) follow; `--max-pages` requires `--all`.
 - `bird followers [--user <userId>] [-n count] [--cursor string] [--all] [--max-pages n] [--json]` — list users that follow you (or another user); `--max-pages` requires `--all`.
 - `bird about <@handle> [--json]` — get account origin and location information for a user.
-- `bird whoami [--json]` — print the authenticated account associated with your cookies.
+- `bird whoami [--json] [--capture-page]` — print the authenticated account associated with your cookies.
 - `bird check` — show which credentials are available and where they were sourced from.
 
 Bookmarks flags:
@@ -313,6 +313,8 @@ Search can return an explicit bottom stop alongside a bottom cursor. For a clean
 
 With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when available. It counts actual fetch starts, including owner checks, handle lookups, compatibility attempts and automatic operation discovery. An interrupted process may exit without reporting its count.
 
+When a response supplies a valid future `Retry-After`, Bird ends the command's remaining request budget, including fallback and discovery reads. Metered output keeps the original `upstreamStatus` and the UTC deadline in `upstreamRetryAt`. Bird accepts both delay seconds and HTTP dates. On HTTP 429 the later of that deadline and `x-rate-limit-reset` wins. The scheduler must honor the deadline across commands, including on transient errors such as HTTP 503.
+
 Single-page capture commands and metered profile and post lookups share one command deadline and a ceiling of eight fetches. `BIRD_CAPTURE_ATTEMPTS` can lower the ceiling to any integer from one through eight. A private collection still requires a verified owner before the timeline request. The capture timeout covers response bodies and discovery, defaults to 20 seconds and is capped at 45 seconds to leave time for the final JSON response. Capture requests do not silently follow redirects. X verification and login redirects stop the read.
 
 | `pageOutcome` | Meaning |
@@ -331,6 +333,8 @@ Membership captures require X’s explicit bottom termination instruction to ret
 A recognized Likes timeline entry can identify a post without returning its content; these IDs appear in `unavailablePostIds` (and are not fabricated into `tweets`). Treat those IDs as positive membership observations, including when no readable tweets appear on a page. Unknown entry shapes and conflicting IDs remain invalid; parser-invalid observations never authorize cursor advancement or removal reconciliation.
 
 `bird whoami --json` returns `{ id, handle, name }` from the authenticated endpoints. It exits nonzero with a redacted `{ error, errorCode }` if the account cannot be determined.
+
+For a bounded recovery check, use `BIRD_CAPTURE_METRICS=1 bird whoami --capture-page --json`. This makes at most one authenticated account-list request with no fallback or redirect follow. A single valid session returns `{ id, handle }` with `responseCategory: "identity"`, HTTP status and request metrics. The numeric ID is a string. Missing credentials cost zero requests. Ambiguous, malformed, denied or challenged responses exit nonzero with a redacted failure and metrics. The caller must match the expected numeric owner and check feed access separately before resuming collection.
 
 `bird profile <handle> --json` returns `{ id, handle, name, raw }` on success. A failure returns `{ error, errorCode }` and exits nonzero.
 

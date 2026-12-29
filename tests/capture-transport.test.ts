@@ -273,6 +273,8 @@ describe('command-scoped capture transport', () => {
     [429, 'rate_limit'],
     [401, 'auth'],
     [403, 'access_denied'],
+    [503, 'upstream'],
+    [404, 'upstream'],
   ] as const)('stops at HTTP %i on a discovery script', async (status, errorCode) => {
     const send = vi.fn(async (url: string) => {
       if (url.includes('/SearchTimeline?')) {
@@ -290,6 +292,56 @@ describe('command-scoped capture transport', () => {
     expect(send).toHaveBeenCalledTimes(6);
     expect(client.upstreamStatus).toBe(status);
     expect(Date.parse(client.upstreamRetryAt ?? '')).toBeGreaterThan(Date.now());
+  });
+
+  it.each([
+    [404, 'upstream'],
+    [503, 'upstream'],
+    [429, 'rate_limit'],
+  ] as const)('honors an HTTP-date on %i across compatibility candidates and later pages', async (status, errorCode) => {
+    const retry = new Date(Date.now() + 7200000).toUTCString();
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('', { status, headers: { 'Retry-After': retry } }))
+      .mockResolvedValue(terminal());
+    vi.stubGlobal('fetch', send);
+    const client = await freshClient();
+    expect(await client.search('first', 20, capture)).toMatchObject({ success: false, errorCode });
+    expect((await client.search('second', 20, capture)).success).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(client.upstreamRequests).toBe(1);
+    expect(client.upstreamStatus).toBe(status);
+    expect(client.upstreamRetryAt).toBe(new Date(retry).toISOString());
+  });
+
+  it('keeps the longer rate reset and stops private collection before the timeline', async () => {
+    const reset = Math.ceil(Date.now() / 1000) + 7200;
+    const send = vi.fn(
+      async () =>
+        new Response('', { status: 429, headers: { 'Retry-After': '5', 'x-rate-limit-reset': String(reset) } }),
+    );
+    vi.stubGlobal('fetch', send);
+    const client = await freshClient();
+    expect(await client.getBookmarks(20, capture)).toMatchObject({ success: false, errorCode: 'rate_limit' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(client.upstreamRetryAt).toBe(new Date(reset * 1000).toISOString());
+  });
+
+  it.each([
+    '-3600',
+    '3000.5',
+    'invalid',
+    new Date(0).toUTCString(),
+  ])('ignores a malformed or expired deadline %s', async (retry) => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('', { status: 404, headers: { 'Retry-After': retry } }))
+      .mockResolvedValue(terminal());
+    vi.stubGlobal('fetch', send);
+    const client = await freshClient();
+    expect((await client.search('fixture', 20, capture)).success).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(client.upstreamRetryAt).toBeUndefined();
   });
 
   it('keeps discovery within the same ceiling and reserves the last slot for the recovered ID', async () => {

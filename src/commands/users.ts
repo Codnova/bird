@@ -1,5 +1,5 @@
 import type { Command } from 'commander';
-import { printCaptureFailure, printCaptureResult, safeCaptureError } from '../cli/capture-page.js';
+import { captureMetrics, printCaptureFailure, printCaptureResult, safeCaptureError } from '../cli/capture-page.js';
 import type { CliContext } from '../cli/shared.js';
 import { normalizeHandle } from '../lib/normalize-handle.js';
 import { TwitterClient } from '../lib/twitter-client.js';
@@ -334,20 +334,28 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
     .command('whoami')
     .description('Show which Twitter account the current credentials belong to')
     .option('--json', 'Output authenticated account identity as JSON')
-    .action(async (cmdOpts: { json?: boolean }) => {
+    .option('--capture-page', 'Check the authenticated account once, without fallback, and return JSON')
+    .action(async (cmdOpts: { json?: boolean; capturePage?: boolean }) => {
       const opts = program.opts();
       const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
       const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
 
       const { cookies, warnings } = await ctx.resolveCredentialsFromOptions(opts);
 
-      for (const warning of warnings) {
-        console.error(`${ctx.p('warn')}${warning}`);
+      if (!cmdOpts.capturePage) {
+        for (const warning of warnings) {
+          console.error(`${ctx.p('warn')}${warning}`);
+        }
       }
 
       if (!cookies.authToken || !cookies.ct0) {
-        if (cmdOpts.json) {
-          console.log(JSON.stringify(safeCaptureError('Missing required credentials', 'auth')));
+        if (cmdOpts.json || cmdOpts.capturePage) {
+          console.log(
+            JSON.stringify({
+              ...safeCaptureError('Missing required credentials', 'auth'),
+              ...(cmdOpts.capturePage ? captureMetrics(0, 'auth') : {}),
+            }),
+          );
           process.exitCode = 1;
           return;
         }
@@ -355,21 +363,31 @@ export function registerUserCommands(program: Command, ctx: CliContext): void {
         process.exit(1);
       }
 
-      if (cookies.source) {
+      if (cookies.source && !cmdOpts.capturePage) {
         console.error(`${ctx.l('source')}${cookies.source}`);
       }
 
-      const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
-      const result = await client.getCurrentUser();
+      const client = new TwitterClient({ cookies, timeoutMs, quoteDepth, captureMode: cmdOpts.capturePage });
+      const result = await client.getCurrentUser({ singleAttempt: cmdOpts.capturePage });
 
       const credentialSource = cookies.source ?? 'env/auto-detected cookies';
 
-      if (cmdOpts.json) {
+      if (cmdOpts.json || cmdOpts.capturePage) {
         if (result.success && result.user) {
-          console.log(JSON.stringify({ id: result.user.id, handle: result.user.username, name: result.user.name }));
-        } else {
           console.log(
-            JSON.stringify(safeCaptureError(result.error ?? 'Could not determine current user', result.errorCode)),
+            JSON.stringify({
+              id: result.user.id,
+              handle: result.user.username,
+              ...(cmdOpts.capturePage ? captureMetrics(client, 'identity') : { name: result.user.name }),
+            }),
+          );
+        } else {
+          const failure = safeCaptureError(result.error ?? 'Could not determine current user', result.errorCode);
+          console.log(
+            JSON.stringify({
+              ...failure,
+              ...(cmdOpts.capturePage ? captureMetrics(client, failure.errorCode) : {}),
+            }),
           );
           process.exitCode = 1;
         }

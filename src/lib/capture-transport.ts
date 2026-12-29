@@ -94,6 +94,12 @@ export class CaptureTransport {
     this.deadline = Date.now() + Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : 20000, 45000);
   }
 
+  /** A provider wait ends this command's compatibility and discovery budget.
+   * The scheduler owns the next launch, even if the wait is short. */
+  stop() {
+    this.remaining = 0;
+  }
+
   async fetch(url: string, init: RequestInit, started: () => void, received: (response: Response) => void) {
     const timeout = this.deadline - Date.now();
     if (timeout <= 0 || this.remaining <= 0) {

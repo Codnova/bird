@@ -6,13 +6,17 @@ import type { CurrentUserResult, TwitterClientOptions } from './twitter-client-t
 import { normalizeQuoteDepth } from './twitter-client-utils.js';
 
 const DECIMAL_SECONDS = /^\d+$/;
+// Date.parse also accepts values such as "-3600" as a calendar year.
+// All three HTTP date forms include a day name and time.
+const HTTP_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[ ,].*\b\d\d:\d\d:\d\d\b/i;
 
 function responseRetryAt(headers: Headers, status: number): string | undefined {
   const now = Date.now();
   const retry = headers.get('retry-after');
   const reset = status === 429 ? headers.get('x-rate-limit-reset') : null;
   const times = [
-    retry === null ? NaN : DECIMAL_SECONDS.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry),
+    retry !== null && DECIMAL_SECONDS.test(retry) ? now + Number(retry) * 1000 : NaN,
+    retry !== null && HTTP_DATE.test(retry) ? Date.parse(retry) : NaN,
     reset !== null && DECIMAL_SECONDS.test(reset) ? Number(reset) * 1000 : NaN,
   ].filter((value) => Number.isFinite(value) && value >= now && value <= 8.64e15);
   return times.length ? new Date(Math.max(...times)).toISOString() : undefined;
@@ -112,7 +116,7 @@ export abstract class TwitterClientBase {
       const retryAt = this.upstreamRetryAt;
       const failure = await this.captureTransport.repair(operation, (url, init) => this.fetchWithTimeout(url, init));
       // A successful asset download cannot turn a failed API read into HTTP 200.
-      if (failure?.errorCode === 'upstream' && this.upstreamStatus === 200) {
+      if (failure?.errorCode === 'upstream' && this.upstreamStatus === 200 && !this.upstreamRetryAt) {
         this.upstreamStatus = status;
         this.upstreamRetryAt = retryAt;
       }
@@ -167,6 +171,9 @@ export abstract class TwitterClientBase {
     this.upstreamStatus = response.status;
     if (response.headers) {
       this.upstreamRetryAt = responseRetryAt(response.headers, response.status);
+      if (this.upstreamRetryAt && Date.parse(this.upstreamRetryAt) > Date.now()) {
+        this.captureTransport?.stop();
+      }
     }
     return response;
   }

@@ -2,6 +2,8 @@
 
 ## Unreleased — Codnova fork
 
+- Add a single-request, metered `whoami --capture-page` for recovery checks. Stop capture retries and discovery when the provider requests a wait, and keep the deadline for the scheduler.
+
 - Identify empty search pages with conflicting end signals so archive clients can verify the boundary independently. Keep the page invalid and withhold its cursors.
 
 - Preserve explicitly identified owner Likes memberships when X returns an empty post result, separately from readable tweets, and retain verified owner identity for trusted partial observations.

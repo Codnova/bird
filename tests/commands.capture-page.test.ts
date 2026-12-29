@@ -452,6 +452,37 @@ describe.each(source)('$name $args capture CLI', ({ name, args, wrap }) => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('preserves a service deadline on the page read after any required lookups', async () => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    const retry = new Date(Date.now() + 7200000).toUTCString();
+    const send = vi.fn(async (url: string) => {
+      if (url.includes('account/multi/list.json')) {
+        return Response.json(identity);
+      }
+      if (url.includes('/UserByScreenName?')) {
+        return Response.json({ data: profile });
+      }
+      return new Response('secret', { status: 503, headers: { 'Retry-After': retry } });
+    });
+    vi.stubGlobal('fetch', send);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', name, ...args, '--capture-page', '--json']);
+    const requests = ['likes', 'bookmarks', 'user-tweets'].includes(name) ? 2 : 1;
+    const raw = stdout.mock.calls[0][0] as string;
+    expect(JSON.parse(raw)).toMatchObject({
+      errorCode: 'upstream',
+      pageOutcome: 'invalid',
+      upstreamStatus: 503,
+      upstreamRetryAt: new Date(retry).toISOString(),
+      upstreamRequests: requests,
+      upstreamMeasurementComplete: true,
+    });
+    expect(send).toHaveBeenCalledTimes(requests);
+    expect(raw).not.toContain('secret');
+    expect(process.exitCode).toBe(1);
+  });
+
   it.each([
     [429, 'rate_limit'],
     [401, 'auth'],
@@ -567,6 +598,114 @@ describe.each(source.filter(({ name }) => name === 'likes' || name === 'bookmark
 });
 
 describe('authenticated identity CLI', () => {
+  async function checkOwner(response: Response) {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    // The command's own limit must hold even when the shared ceiling is higher.
+    vi.stubEnv('BIRD_CAPTURE_ATTEMPTS', '8');
+    const send = vi.fn().mockResolvedValueOnce(response).mockResolvedValue(Response.json(identity.users[0]));
+    vi.stubGlobal('fetch', send);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'whoami', '--capture-page', '--json']);
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      'https://x.com/i/api/1.1/account/multi/list.json',
+      expect.objectContaining({ redirect: 'manual', method: 'GET' }),
+    );
+    expect(stdout).toHaveBeenCalledTimes(1);
+    expect(stderr).not.toHaveBeenCalled();
+    const text = stdout.mock.calls[0][0] as string;
+    expect(text).not.toContain('secret');
+    const output = JSON.parse(text);
+    expect(output).toMatchObject({
+      upstreamRequests: 1,
+      upstreamMeasurementComplete: true,
+      upstreamStatus: response.status,
+    });
+    return output;
+  }
+
+  it('returns only a verified owner and measured request for recovery', async () => {
+    const user = { ...identity.users[0], user_id: '1234567890123456789', name: 'secret name' };
+    expect(await checkOwner(Response.json({ users: [user] }))).toEqual({
+      id: user.user_id,
+      handle: user.screen_name,
+      upstreamRequests: 1,
+      upstreamMeasurementComplete: true,
+      upstreamStatus: 200,
+      responseCategory: 'identity',
+    });
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([
+    ['missing endpoint', new Response('secret', { status: 404 }), 'upstream'],
+    ['invalid JSON', new Response('secret'), 'upstream'],
+    ['unrecognized schema', Response.json(identity.users[0]), 'upstream'],
+    ['partial success', Response.json(identity, { status: 206 }), 'upstream'],
+    ['missing session', Response.json({ users: [] }), 'auth'],
+    ['invalid session', Response.json({ users: [{ ...identity.users[0], is_auth_valid: false }] }), 'auth'],
+    ['multiple sessions', Response.json({ users: [...identity.users, ...identity.users] }), 'auth'],
+    ['conflicting IDs', Response.json({ ...identity, user_id: '999' }), 'auth'],
+    ['contradictory user fields', Response.json({ users: [{ ...identity.users[0], id: '999' }] }), 'auth'],
+    ['malformed errors', Response.json({ ...identity, errors: {} }), 'upstream'],
+    ['numeric ID rounded by JSON', Response.json({ users: [{ ...identity.users[0], user_id: 1e18 }] }), 'auth'],
+    ['zero ID', Response.json({ users: [{ ...identity.users[0], user_id: '0' }] }), 'auth'],
+    ['login', new Response('secret', { status: 302, headers: { location: '/i/flow/login' } }), 'auth'],
+    ['denial', new Response('secret', { status: 403 }), 'access_denied'],
+    [
+      'challenge',
+      new Response('secret', { status: 302, headers: { location: '/account/access' } }),
+      'verification_required',
+    ],
+    [
+      'challenge in JSON',
+      Response.json({ ...identity, errors: [{ code: 'CHALLENGE_REQUIRED' }] }),
+      'verification_required',
+    ],
+  ] as const)('stops on %s without any fallback or identity disclosure', async (_label, response, errorCode) => {
+    const output = await checkOwner(response);
+    expect(output).toMatchObject({ errorCode, responseCategory: errorCode });
+    expect(output).not.toHaveProperty('id');
+    expect(output).not.toHaveProperty('handle');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reports a service wait from the owner endpoint without exposing its body', async () => {
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    expect(await checkOwner(new Response('secret', { status: 503, headers: { 'Retry-After': '7200' } }))).toMatchObject(
+      {
+        responseCategory: 'upstream',
+        errorCode: 'upstream',
+        upstreamRetryAt: new Date(now + 7200000).toISOString(),
+      },
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reports no attempts when the owner check lacks credentials', async () => {
+    vi.stubEnv('BIRD_CAPTURE_METRICS', '1');
+    vi.spyOn(ctx, 'resolveCredentialsFromOptions').mockResolvedValue({
+      cookies: { ...validCookies, authToken: null },
+      warnings: ['secret'],
+    });
+    const send = vi.fn();
+    vi.stubGlobal('fetch', send);
+    const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await buildProgram().parseAsync(['node', 'bird', 'whoami', '--capture-page']);
+    expect(send).not.toHaveBeenCalled();
+    expect(stderr).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.mock.calls[0][0] as string)).toEqual({
+      error: 'Missing required credentials',
+      errorCode: 'auth',
+      responseCategory: 'auth',
+      upstreamRequests: 0,
+      upstreamMeasurementComplete: true,
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
   it('prints only authenticated identity in whoami JSON', async () => {
     vi.stubGlobal(
       'fetch',

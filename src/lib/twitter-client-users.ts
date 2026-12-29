@@ -7,6 +7,7 @@ import type { CurrentUserResult, FollowingResult, TwitterUser } from './twitter-
 import { extractCursorFromInstructions, parseUsersFromInstructions } from './twitter-client-utils.js';
 
 const USER_ID_REGEX = /^\d+$/;
+const OWNER_ID_REGEX = /^[1-9]\d*$/;
 
 type RestUser = {
   id_str?: string;
@@ -21,8 +22,33 @@ type RestUser = {
   created_at?: string;
 };
 
+type IdentityOptions = { singleAttempt?: boolean };
+
+type IdentityFields = {
+  user_id?: string;
+  user_id_str?: string;
+  id_str?: string;
+  id?: string | number;
+  screen_name?: string;
+  name?: string;
+};
+
+function confirmsOwner(id: unknown, ...records: (IdentityFields | undefined)[]): boolean {
+  if (typeof id !== 'string' || !OWNER_ID_REGEX.test(id)) {
+    return false;
+  }
+  // Never use an imprecise JSON number as proof of a long account ID.
+  return records.every(
+    (record) =>
+      !record ||
+      [record.id, record.id_str, record.user_id, record.user_id_str].every(
+        (value) => value === undefined || value === id || (Number.isSafeInteger(value) && String(value) === id),
+      ),
+  );
+}
+
 export interface TwitterClientUserMethods {
-  getCurrentUser(): Promise<CurrentUserResult>;
+  getCurrentUser(options?: IdentityOptions): Promise<CurrentUserResult>;
   getFollowing(userId: string, count?: number, cursor?: string): Promise<FollowingResult>;
   getFollowers(userId: string, count?: number, cursor?: string): Promise<FollowingResult>;
 }
@@ -170,7 +196,7 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
     /**
      * Fetch the account associated with the current cookies
      */
-    async getCurrentUser(): Promise<CurrentUserResult> {
+    async getCurrentUser({ singleAttempt = false }: IdentityOptions = {}): Promise<CurrentUserResult> {
       // The authenticated account-switcher endpoint is explicit about which sessions are valid.
       // With only the session's auth_token and ct0, a single valid account identifies its owner.
       // Never guess from a public profile or free-form HTML, or choose among multiple valid accounts.
@@ -193,7 +219,9 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
         return { success: true, user: { id, username, name: typeof name === 'string' && name ? name : username } };
       };
 
-      for (const url of candidateUrls) {
+      // Recovery checks have their own single-read contract, independent of
+      // the command's general attempt ceiling and compatibility fallbacks.
+      for (const url of singleAttempt ? [multiUrl] : candidateUrls) {
         try {
           const response = await this.fetchWithTimeout(url, { method: 'GET', headers: this.getHeaders() });
           if (!response.ok) {
@@ -201,26 +229,30 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
             if (failure.errorCode !== 'upstream') {
               return { success: false, error: failure.error, errorCode: failure.errorCode };
             }
-            if (this.captureTransport && response.status >= 500) {
+            if (singleAttempt || (this.captureTransport && response.status >= 500)) {
               return failure;
             }
             lastError = `HTTP ${response.status}`;
             continue;
           }
 
-          const data = (await response.json()) as {
-            users?: Array<{ user_id?: string; screen_name?: string; name?: string; is_auth_valid?: boolean }>;
-            user_id?: string;
-            user_id_str?: string;
-            id_str?: string;
-            screen_name?: string;
-            name?: string;
-            user?: { id_str?: string; id?: string | number; screen_name?: string; name?: string };
+          const data = (await response.json()) as IdentityFields & {
+            users?: Array<IdentityFields & { is_auth_valid?: boolean }>;
+            user?: IdentityFields;
+            error?: unknown;
             errors?: Array<{ message?: string; code?: number }>;
           };
           if (data.errors?.length) {
             const errorCode = readErrorCode(data.errors);
             return { success: false, error: 'Could not determine current user', errorCode };
+          }
+          if (
+            singleAttempt &&
+            (response.status !== 200 ||
+              data.error !== undefined ||
+              (data.errors !== undefined && !Array.isArray(data.errors)))
+          ) {
+            return { success: false, error: 'Invalid identity response', errorCode: 'upstream' };
           }
           if (url === multiUrl) {
             if (!Array.isArray(data.users)) {
@@ -233,6 +265,9 @@ export function withUsers<TBase extends AbstractConstructor<TwitterClientBase>>(
               return { success: false, error: 'Authenticated account is missing or ambiguous', errorCode: 'auth' };
             }
             const user = validAccounts[0];
+            if (singleAttempt && !confirmsOwner(user.user_id, user, data, data.user)) {
+              return { success: false, error: 'Authenticated account is missing or ambiguous', errorCode: 'auth' };
+            }
             const result = acceptedUser(user.user_id, user.screen_name, user.name);
             if (result) {
               return result;
