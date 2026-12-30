@@ -1,3 +1,4 @@
+import { isCollectorMode } from './collector-session.js';
 import type { GraphqlTweetResult, TweetData, TweetMedia, TwitterUser } from './twitter-client-types.js';
 
 export function normalizeQuoteDepth(value?: number): number {
@@ -320,7 +321,7 @@ export function extractArticleText(result: GraphqlTweetResult | undefined): stri
   }
 
   const articleResult = article.article_results?.result ?? article;
-  if (process.env.BIRD_DEBUG_ARTICLE === '1') {
+  if (!isCollectorMode() && process.env.BIRD_DEBUG_ARTICLE === '1') {
     console.error(
       '[bird][debug][article] payload:',
       JSON.stringify(

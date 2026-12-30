@@ -248,7 +248,18 @@ Write operations:
 2. Environment variables: `AUTH_TOKEN`, `CT0` (fallback: `TWITTER_AUTH_TOKEN`, `TWITTER_CT0`)
 3. Browser cookies via `@steipete/sweet-cookie` (override via `--cookie-source` order)
 
-Browser cookie sources:
+### Strict collector sessions
+
+X Intelligence starts the trusted Bird JavaScript entry point directly. For each request it sets `BIRD_STRICT_CREDENTIALS=1`, `BIRD_CREDENTIALS_FD=0` and `BIRD_CAPTURE_METRICS=1` and sends one compact UTF-8 JSON object containing only `AUTH_TOKEN` and `CT0` as strings through a private stdin pipe. The worker closes the pipe immediately. Bird limits each cookie to 8 KiB and the pipe to 16 KiB plus 64 bytes for the JSON envelope. It rejects an open pipe after five seconds, regular files, terminals, malformed values, credential flags, and any simultaneous environment cookies. It never consults browser profiles or local configuration in this mode. Don't place actual cookie values in command arguments, logs, examples, or the archive.
+
+The collector can run `whoami`, `user-tweets`, `list-timeline`, `search`, `bookmarks` and `likes` in JSON mode with `--capture-page`, plus JSON `profile` and `read` lookups. It refuses write commands and other operations. The local `check` command only reports credential presence and source. It never displays cookie prefixes, even outside collector mode.
+
+Before accepting a new or replaced connection, run `bird whoami --capture-page --json` through the same secure launcher. Compare the returned numeric owner ID as a string and stop on a mismatch or an ambiguous response. Ordinary reads don't add an identity request. The read-only restriction applies to Bird's collector CLI. The underlying session cookies still grant account access and require protection.
+
+For older launchers only, strict mode without `BIRD_CREDENTIALS_FD` accepts a single `AUTH_TOKEN` and `CT0` environment pair. The `TWITTER_AUTH_TOKEN` and `TWITTER_CT0` aliases are disabled. A declared but invalid or failed pipe can never fall back to this compatibility path.
+
+### Browser cookie locations
+
 - Safari: `~/Library/Cookies/Cookies.binarycookies` (fallback: `~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies`)
 - Chrome: `~/Library/Application Support/Google/Chrome/<Profile>/Cookies`
 - Firefox: `~/Library/Application Support/Firefox/Profiles/<profile>/cookies.sqlite`
@@ -451,7 +462,7 @@ pnpm run lint
 This repository is the maintained source used by X Intelligence. Use Node 24.18.0 and pnpm 10 explicitly so local builds use the same lockfile semantics as CI:
 
 ```bash
-cd /home/codiox/dev/bird
+cd /home/codiox/Dev/bird
 fnm exec --using=24.18.0 corepack pnpm@10 install --frozen-lockfile
 fnm exec --using=24.18.0 corepack pnpm@10 run lint
 fnm exec --using=24.18.0 corepack pnpm@10 test
@@ -463,7 +474,7 @@ Use a clean source checkout at the archive's pinned Bird revision. Record the fu
 
 Inspect the generated tarball before installing it. A release package must contain `package.json`, `dist/cli.js`, required `dist/` assets, `README.md`, `CHANGELOG.md`, and `LICENSE`; its metadata must name this Codnova repository and declare the `bird` binary. Install only an inspected local tarball into the intended npm prefix. If installation or validation fails, leave collection paused and repair the local tarball/build; do not silently fall back to a public npm package.
 
-X Intelligence invokes Bird through `/home/codiox/.local/bin/bird`, a credential-loading wrapper that delegates to `/home/codiox/.npm-global/bin/bird`. The wrapper, `/home/codiox/.config/bird`, its personal credential file, and Bird's query-ID cache are not uninstall targets. Verify `bird --version` through the delegated executable and wrapper after any replacement. Do not capture or persist `bird check` output because it includes credential prefixes.
+Test the pinned `dist/cli.js` entry point with the archive's offline contract suite before enabling collection. Legacy standalone installations may retain a personal credential wrapper and query-ID cache. Keep these separate from the archive launcher's credentials and never log authentication data.
 
 ## Notes
 

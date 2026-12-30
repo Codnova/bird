@@ -13,6 +13,7 @@
 import { createProgram, KNOWN_COMMANDS } from './cli/program.js';
 import { createCliContext } from './cli/shared.js';
 import { resolveCliInvocation } from './lib/cli-args.js';
+import { isCollectorMode } from './lib/collector-session.js';
 
 const rawArgs: string[] = process.argv.slice(2);
 const normalizedArgs: string[] = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs;
@@ -28,8 +29,13 @@ if (showHelp) {
   process.exit(0);
 }
 
-if (argv) {
-  program.parse(argv);
-} else {
-  program.parse(['node', 'bird', ...normalizedArgs]);
+try {
+  await program.parseAsync(argv ?? ['node', 'bird', ...normalizedArgs]);
+} catch (error) {
+  if (!isCollectorMode()) {
+    throw error;
+  }
+  // Never expose parser input, request headers or unexpected response data.
+  console.error('Bird collector invocation failed.');
+  process.exitCode = 1;
 }

@@ -8,6 +8,7 @@ import {
   readHttpFailure,
   requiredReadFailure,
 } from './capture-page.js';
+import { isCollectorMode } from './collector-session.js';
 import { normalizeHandle } from './normalize-handle.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
@@ -68,7 +69,7 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
     }
 
     private logBookmarksDebug(message: string, data?: Record<string, unknown>): void {
-      if (process.env.BIRD_DEBUG_BOOKMARKS !== '1') {
+      if (isCollectorMode() || process.env.BIRD_DEBUG_BOOKMARKS !== '1') {
         return;
       }
       if (data) {

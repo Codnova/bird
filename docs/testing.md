@@ -2,6 +2,7 @@
 
 ## Unit tests (default)
 - `pnpm test` (all default tests are offline; capture-page command cases use mocked responses and compare actual CLI output with shared golden fixtures).
+- For the collector security contract, run `pnpm exec vitest run tests/strict-credentials.test.ts tests/collector-pipe.test.ts`. These tests use synthetic cookies and a local request fixture. No X account is needed.
 - Regenerate the synthetic capture fixtures only when a contract change is intentional: `BIRD_UPDATE_CAPTURE_FIXTURES=1 pnpm exec vitest run tests/commands.capture-page.test.ts`.
 - For archive deployment, use the offline suite and an isolated build. Do not enable live tests during archive smoke verification.
 - [Replay a failed timeline capture offline](capture-structure.md) using a bounded, synthetic sample.

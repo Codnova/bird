@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Command } from 'commander';
 import JSON5 from 'json5';
 import kleur from 'kleur';
+import { isCollectorMode } from '../lib/collector-session.js';
 import { type CookieSource, resolveCredentials } from '../lib/cookies.js';
 import { extractTweetId } from '../lib/extract-tweet-id.js';
 import {
@@ -255,9 +256,11 @@ export function createCliContext(normalizedArgs: string[], env: NodeJS.ProcessEn
     return kleur.gray(prefix);
   };
 
-  const config = loadConfig((message) => {
-    console.error(colors.muted(`${p('warn')}${message}`));
-  });
+  const config: BirdConfig = isCollectorMode(env)
+    ? {}
+    : loadConfig((message) => {
+        console.error(colors.muted(`${p('warn')}${message}`));
+      });
 
   function applyOutputFromCommand(command: Command): void {
     const opts = command.optsWithGlobals() as { plain?: boolean; emoji?: boolean; color?: boolean };

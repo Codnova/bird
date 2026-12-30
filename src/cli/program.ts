@@ -14,6 +14,7 @@ import { registerSearchCommands } from '../commands/search.js';
 import { registerUnbookmarkCommand } from '../commands/unbookmark.js';
 import { registerUserTweetsCommand } from '../commands/user-tweets.js';
 import { registerUserCommands } from '../commands/users.js';
+import { isCollectorMode } from '../lib/collector-session.js';
 import { getCliVersion } from '../lib/version.js';
 import { type CliContext, collectCookieSource } from './shared.js';
 
@@ -45,8 +46,33 @@ export const KNOWN_COMMANDS = new Set([
   'check',
 ]);
 
+// Check the parsed command, never an argv substring or an option value.
+// These are the archive's read-only, bounded command paths. No browser or
+// human-oriented fallbacks should run while a collector session is attached.
+function isCollectorRead(command: Command): boolean {
+  const name = command.name();
+  if (name === 'check') {
+    return true; // local presence check, no X request
+  }
+  const opts = command.opts();
+  if (process.env.BIRD_CAPTURE_METRICS !== '1' || !(opts.json || opts.jsonFull)) {
+    return false;
+  }
+  return (
+    name === 'profile' ||
+    name === 'read' ||
+    (opts.capturePage === true &&
+      ['whoami', 'user-tweets', 'list-timeline', 'search', 'bookmarks', 'likes'].includes(name))
+  );
+}
+
 export function createProgram(ctx: CliContext): Command {
   const program: Command = new Command();
+
+  if (isCollectorMode()) {
+    // Commander can include an untrusted argument verbatim in a parse error.
+    program.configureOutput({ writeErr: () => process.stderr.write('Invalid or disallowed collector command.\n') });
+  }
 
   program.configureHelp({
     showGlobalOptions: true,
@@ -137,6 +163,9 @@ export function createProgram(ctx: CliContext): Command {
     .option('--no-color', 'Disable ANSI colors (or set NO_COLOR)');
 
   program.hook('preAction', (_thisCommand, actionCommand) => {
+    if (isCollectorMode() && !isCollectorRead(actionCommand)) {
+      program.error('Command not allowed for collector sessions.', { code: 'bird.collectorReadOnly' });
+    }
     ctx.applyOutputFromCommand(actionCommand);
   });
 
