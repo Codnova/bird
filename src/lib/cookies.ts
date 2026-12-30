@@ -4,6 +4,7 @@
  */
 
 import { getCookies } from '@steipete/sweet-cookie';
+import { isCollectorMode, MAX_COOKIE_BYTES, readCollectorCredentials } from './collector-session.js';
 
 export interface TwitterCookies {
   authToken: string | null;
@@ -38,6 +39,34 @@ function cookieHeader(authToken: string, ct0: string): string {
 
 function buildEmpty(): TwitterCookies {
   return { authToken: null, ct0: null, cookieHeader: null, source: null };
+}
+
+// RFC 6265 cookie-octet. A delimiter or whitespace must never create a
+// second cookie or change the session selected by the credential wrapper.
+const cookieValue = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
+
+async function resolveStrictSession(options: { authToken?: string; ct0?: string }): Promise<CookieExtractionResult> {
+  const pair =
+    options.authToken === undefined && options.ct0 === undefined ? await readCollectorCredentials() : undefined;
+  const { AUTH_TOKEN: authToken, CT0: ct0 } = pair ?? {};
+  if (
+    !authToken ||
+    !ct0 ||
+    authToken.length > MAX_COOKIE_BYTES ||
+    ct0.length > MAX_COOKIE_BYTES ||
+    !cookieValue.test(authToken) ||
+    !cookieValue.test(ct0)
+  ) {
+    return {
+      cookies: buildEmpty(),
+      warnings: ['A single valid collector session is required.'],
+    };
+  }
+  const source = process.env.BIRD_CREDENTIALS_FD === '0' ? 'private pipe' : 'strict environment';
+  return {
+    cookies: { authToken, ct0, cookieHeader: cookieHeader(authToken, ct0), source },
+    warnings: [],
+  };
 }
 
 function readEnvCookie(cookies: TwitterCookies, keys: readonly string[], field: 'authToken' | 'ct0'): void {
@@ -165,7 +194,8 @@ export async function extractCookiesFromFirefox(profile?: string): Promise<Cooki
 
 /**
  * Resolve Twitter credentials from multiple sources.
- * Priority: CLI args > environment variables > browsers (ordered).
+ * Strict collector sessions accept one pipe pair or one legacy environment pair.
+ * Default priority: CLI args > environment variables > browsers (ordered).
  */
 export async function resolveCredentials(options: {
   authToken?: string;
@@ -175,6 +205,9 @@ export async function resolveCredentials(options: {
   firefoxProfile?: string;
   cookieTimeoutMs?: number;
 }): Promise<CookieExtractionResult> {
+  if (isCollectorMode()) {
+    return resolveStrictSession(options);
+  }
   const warnings: string[] = [];
   const cookies = buildEmpty();
   const cookieTimeoutMs =

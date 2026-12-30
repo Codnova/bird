@@ -12,6 +12,10 @@ Bots are not welcome on X/Twitter. If you absolutely have to, use browser automa
 
 ## Install
 
+**Codnova fork:** X Intelligence uses this maintained fork, not the upstream registry package. For installation, see [Maintaining the Codnova fork](#maintaining-the-codnova-fork). The fork-specific `profile` and `--capture-page` contracts are not guaranteed to exist in upstream Bird.
+
+The following commands install the upstream package, not the maintained dependency:
+
 ```bash
 npm install -g @steipete/bird
 # or
@@ -52,6 +56,9 @@ bird thread 1234567890123456789 --max-pages 3 --json
 bird search "from:steipete" -n 5
 bird mentions -n 5
 bird mentions --user @steipete -n 5
+
+# Account profile without reading the timeline
+bird profile @steipete --json
 
 # User tweets (profile timeline)
 bird user-tweets @steipete -n 20
@@ -179,10 +186,11 @@ Fields:
 - `bird thread <tweet-id-or-url> [--all] [--max-pages n] [--cursor string] [--delay ms] [--author-chain] [--author-only] [--rooted-thread] [--thread-meta] [--json]` — show the full conversation thread; `--author-chain` filters to the author's connected self-reply chain; `--author-only` includes all tweets from the target tweet's author; `--rooted-thread` keeps the reply chain from root through the target and descendants; `--thread-meta` adds thread position metadata fields.
 - `bird search "<query>" [-n count] [--all] [--max-pages n] [--cursor string] [--json]` — search for tweets matching a query; `--max-pages` requires `--all` or `--cursor`.
 - `bird mentions [-n count] [--user @handle] [--json]` — find tweets mentioning a user (defaults to the authenticated user).
+- `bird profile <@handle> [--json]` — standalone account lookup, includes stable account ID and raw profile data; does not fetch posts.
 - `bird user-tweets <@handle> [-n count] [--cursor string] [--max-pages n] [--delay ms] [--json]` — get tweets from a user's profile timeline.
 - `bird bookmarks [-n count] [--folder-id id] [--all] [--max-pages n] [--cursor string] [--expand-root-only] [--author-chain] [--author-only] [--full-chain-only] [--include-ancestor-branches] [--include-parent] [--thread-meta] [--sort-chronological] [--json]` — list your bookmarked tweets (or a specific bookmark folder); expansion flags control thread context; `--max-pages` requires `--all` or `--cursor`.
 - `bird unbookmark <tweet-id-or-url...>` — remove one or more bookmarks by tweet ID or URL.
-- `bird likes [-n count] [--all] [--max-pages n] [--cursor string] [--json] [--json-full]` — list your liked tweets; `--max-pages` requires `--all` or `--cursor`.
+- `bird likes [-n count] [--all] [--max-pages n] [--cursor string] [--capture-page] [--owner-handle handle] [--json] [--json-full]` — list your liked tweets; `--max-pages` requires `--all` or `--cursor`.
 - `bird news [-n count] [--ai-only] [--with-tweets] [--tweets-per-item n] [--for-you] [--news-only] [--sports] [--entertainment] [--trending-only] [--json]` — fetch news and trending topics from X's Explore tabs.
 - `bird trending` — alias for `news` command.
 - `bird lists [--member-of] [-n count] [--json]` — list your lists (owned or memberships).
@@ -190,7 +198,7 @@ Fields:
 - `bird following [--user <userId>] [-n count] [--cursor string] [--all] [--max-pages n] [--json]` — list users that you (or another user) follow; `--max-pages` requires `--all`.
 - `bird followers [--user <userId>] [-n count] [--cursor string] [--all] [--max-pages n] [--json]` — list users that follow you (or another user); `--max-pages` requires `--all`.
 - `bird about <@handle> [--json]` — get account origin and location information for a user.
-- `bird whoami` — print which Twitter account your cookies belong to.
+- `bird whoami [--json] [--capture-page]` — print the authenticated account associated with your cookies.
 - `bird check` — show which credentials are available and where they were sourced from.
 
 Bookmarks flags:
@@ -240,7 +248,18 @@ Write operations:
 2. Environment variables: `AUTH_TOKEN`, `CT0` (fallback: `TWITTER_AUTH_TOKEN`, `TWITTER_CT0`)
 3. Browser cookies via `@steipete/sweet-cookie` (override via `--cookie-source` order)
 
-Browser cookie sources:
+### Strict collector sessions
+
+X Intelligence starts the trusted Bird JavaScript entry point directly. For each request it sets `BIRD_STRICT_CREDENTIALS=1`, `BIRD_CREDENTIALS_FD=0` and `BIRD_CAPTURE_METRICS=1` and sends one compact UTF-8 JSON object containing only `AUTH_TOKEN` and `CT0` as strings through a private stdin pipe. The worker closes the pipe immediately. Bird limits each cookie to 8 KiB and the pipe to 16 KiB plus 64 bytes for the JSON envelope. It rejects an open pipe after five seconds, regular files, terminals, malformed values, credential flags, and any simultaneous environment cookies. It never consults browser profiles or local configuration in this mode. Don't place actual cookie values in command arguments, logs, examples, or the archive.
+
+The collector can run `whoami`, `user-tweets`, `list-timeline`, `search`, `bookmarks` and `likes` in JSON mode with `--capture-page`, plus JSON `profile` and `read` lookups. It refuses write commands and other operations. The local `check` command only reports credential presence and source. It never displays cookie prefixes, even outside collector mode.
+
+Before accepting a new or replaced connection, run `bird whoami --capture-page --json` through the same secure launcher. Compare the returned numeric owner ID as a string and stop on a mismatch or an ambiguous response. Ordinary reads don't add an identity request. The read-only restriction applies to Bird's collector CLI. The underlying session cookies still grant account access and require protection.
+
+For older launchers only, strict mode without `BIRD_CREDENTIALS_FD` accepts a single `AUTH_TOKEN` and `CT0` environment pair. The `TWITTER_AUTH_TOKEN` and `TWITTER_CT0` aliases are disabled. A declared but invalid or failed pipe can never fall back to this compatibility path.
+
+### Browser cookie locations
+
 - Safari: `~/Library/Cookies/Cookies.binarycookies` (fallback: `~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies`)
 - Chrome: `~/Library/Application Support/Google/Chrome/<Profile>/Cookies`
 - Firefox: `~/Library/Application Support/Firefox/Profiles/<profile>/cookies.sqlite`
@@ -276,8 +295,61 @@ Environment shortcuts:
 
 - `--json` prints raw tweet objects for read/replies/thread/search/mentions/user-tweets/bookmarks/likes.
 - When using `--json` with pagination (`--all`, `--cursor`, `--max-pages`, or for `user-tweets` when `-n > 20`), output is `{ tweets, nextCursor }`.
+- If a paginated `thread` or `replies` command encounters a cursor cycle, it returns partial results with `pageOutcome: "stalled"`, a null cursor and a nonzero exit status. Resuming a thread from a reply can require one extra lookup to identify the original conversation.
 - `read` returns full text for Notes and Articles when present.
 - Use `--plain` for stable, script-friendly output (no emoji, no color).
+
+### Capture mode (Codnova fork)
+
+For archive software, use `--capture-page` with `list-timeline`, `user-tweets`, `bookmarks` (including folders), `likes`, or `search`. Example:
+
+```bash
+bird user-tweets @handle --count 20 --capture-page --json-full
+bird user-tweets @handle --user-id 123456789 --capture-page --replies-only --json-full
+bird bookmarks --capture-page --cursor "<previous cursor>" --json
+bird likes --all --max-pages 1 --capture-page --json-full --owner-handle "<your handle>"
+```
+
+Capture mode always prints one JSON object and reads one **whole** upstream timeline page; the count is a request-size hint, not a cap on returned records. It overrides multi-page options and ignores bookmark expansion/filtering flags to preserve actual bookmark membership. Compatibility retries may require additional upstream calls. User timelines normally look up the handle before reading a page. Keep ordinary commands for count-limited or expanded output.
+
+The [replies comparison](docs/account-replies.md) supports an optional one-page read for a known numeric account ID. The [offline replay guide](docs/capture-structure.md) describes how to reproduce unexpected response layouts without retaining post text or requesting another page.
+
+For a known account, `user-tweets HANDLE --capture-page --user-id ID` uses the numeric ID as the authority and skips the handle lookup. A different ID in the returned timeline stops capture. An explicit `UserUnavailable` result is reported as unavailable.
+
+Add `--replies-only` to read the [dedicated Replies tab](docs/account-replies.md) in one request. Use `replyPostIds` to distinguish the requested account’s replies from conversation context. The older `--include-replies` experiment uses a separate combined timeline that returned 404 during testing. Neither comparison automatically retries.
+
+List capture disables the optional translation lookup that can fail an entire page. On account, List and search pages, posts encountered only as pins appear in the optional `pinnedPostIds` array. Keep the content and exclude those IDs from chronological progress. A post that also appears as an ordinary entry on the same page remains chronological.
+
+Search can return an explicit bottom stop alongside a bottom cursor. Bird reports `conflicting_cursors`, exits nonzero and withholds both the cursor and terminal evidence. An empty pair of added cursors may carry the legacy `pageDiagnostic.emptySearchBoundary` hint. A continued search with exactly two cursor replacements in top-to-bottom order followed by a bottom stop can also carry `pageDiagnostic.searchBoundary` set to `replace_stop_v1`. This identifies a specific response shape for measuring retries. It never establishes date coverage, absence of posts, or permission to remove saved data.
+
+Only a recognized cursor pair with distinct values and roles can identify that replacement pattern. Blank values, conflicting roles, mixed records, repeated stops and mid-page cache resets invalidate pagination. Keep any independently parsed posts. Treat absent or unfamiliar diagnostic versions conservatively. See the [offline replay guide](docs/capture-structure.md) for the limits of structural samples.
+
+With `BIRD_CAPTURE_METRICS=1`, capture output includes `upstreamRequests` when available. It counts actual fetch starts, including owner checks, handle lookups, compatibility attempts and automatic operation discovery. An interrupted process may exit without reporting its count.
+
+When a response supplies a valid future `Retry-After`, Bird ends the command's remaining request budget, including fallback and discovery reads. Metered output keeps the original `upstreamStatus` and the UTC deadline in `upstreamRetryAt`. Bird accepts both delay seconds and HTTP dates. On HTTP 429 the later of that deadline and `x-rate-limit-reset` wins. The scheduler must honor the deadline across commands, including on transient errors such as HTTP 503.
+
+Single-page capture commands and metered profile and post lookups share one command deadline and a ceiling of eight fetches. `BIRD_CAPTURE_ATTEMPTS` can lower the ceiling to any integer from one through eight. A private collection still requires a verified owner before the timeline request. The capture timeout covers response bodies and discovery, defaults to 20 seconds and is capped at 45 seconds to leave time for the final JSON response. Capture requests do not silently follow redirects. X verification and login redirects stop the read.
+
+| `pageOutcome` | Meaning |
+| --- | --- |
+| `continuation` | A recognized complete page and a new nonempty `nextCursor`; the tweet array can be empty. |
+| `terminal` | Recognized complete page with evidence of the end, not simply an empty result; `nextCursor` is null. |
+| `stalled` | The upstream bottom cursor repeated the requested cursor. The repeated value is preserved for diagnosis. Never certify completion. |
+| `invalid` | Missing, unrecognized, conflicting or incomplete page; or request failure. Never certify completion or checkpoint past this page. |
+
+The envelope is `{ tweets, nextCursor, pageOutcome }`. Invalid results exit nonzero and also print a redacted `error` and `errorCode` drawn from `rate_limit`, `verification_required`, `auth`, `access_denied`, `unavailable` or `upstream`. An explicit verification challenge must stop unattended collection until the account owner verifies access. A generic error cannot establish that a challenge occurred. Bird checks nested GraphQL challenge codes, including errors carried by HTTP 200. Code 326 alone is ambiguous and needs an account lock message. With capture metrics enabled, other upstream GraphQL failures have the sanitized category `graphql_error`. The error code remains `upstream`. Stalled and parser-invalid results include a bounded `pageDiagnostic` of reasons and counts, without upstream body text. A stalled result exits zero because the response was readable, but its status must not be interpreted as successful completion. Preserve any observed posts separately from a confirmed cursor checkpoint. Only a proven terminal complete bookmark or Likes scan may reconcile removals.
+
+Each Likes, Bookmarks or bookmark folder capture verifies the signed-in account before reading its page. Bird includes `owner: { id, handle }` on every valid page and every parser-invalid page with trusted membership observations. Compare the stable owner ID with the expected account before accepting membership or resuming a scan. Ambiguous identity stops the read. Likes also accepts an optional expected `--owner-handle` (or `BIRD_OWNER_HANDLE`).
+
+Membership captures require X’s explicit bottom termination instruction to return `pageOutcome: "terminal"` with `terminalEvidence: "bottom"`. Require both fields and one consistent verified owner throughout the scan before reconciling removals. If a page contains posts but lacks both a bottom cursor and termination, Bird returns `invalid` with `pageDiagnostic.reason: "no_terminal_evidence"` and retains the observed posts.
+
+A recognized Likes timeline entry can identify a post without returning its content; these IDs appear in `unavailablePostIds` (and are not fabricated into `tweets`). Treat those IDs as positive membership observations, including when no readable tweets appear on a page. Unknown entry shapes and conflicting IDs remain invalid; parser-invalid observations never authorize cursor advancement or removal reconciliation.
+
+`bird whoami --json` returns `{ id, handle, name }` from the authenticated endpoints. It exits nonzero with a redacted `{ error, errorCode }` if the account cannot be determined.
+
+For a bounded recovery check, use `BIRD_CAPTURE_METRICS=1 bird whoami --capture-page --json`. This makes at most one authenticated account-list request with no fallback or redirect follow. A single valid session returns `{ id, handle }` with `responseCategory: "identity"`, HTTP status and request metrics. The numeric ID is a string. Missing credentials cost zero requests. Ambiguous, malformed, denied or challenged responses exit nonzero with a redacted failure and metrics. The caller must match the expected numeric owner and check feed access separately before resuming collection.
+
+`bird profile <handle> --json` returns `{ id, handle, name, raw }` on success. A failure returns `{ error, errorCode }` and exits nonzero.
 
 ### JSON Schema
 
@@ -339,17 +411,14 @@ it can refresh that mapping by scraping X’s public web client bundles and cach
 Runtime cache:
 - Default path: `~/.config/bird/query-ids-cache.json`
 - Override path: `BIRD_QUERY_IDS_CACHE=/path/to/file.json`
-- TTL: 24h (stale cache is still used, but marked “not fresh”)
+- The default freshness period is 24 hours. Capture reads track the last update for each operation independently.
 
-Auto-recovery:
-- On GraphQL `404` (query ID invalid), `bird` forces a refresh once and retries.
-- For `TweetDetail`/`SearchTimeline`, `bird` also rotates through a small set of known fallback IDs to reduce
-  breakage while refreshing.
+Bird keeps IDs proven by successful reads in a separate `verified` map. Single-attempt capture and both Replies comparisons prefer a proven ID even after 24 hours. Other captures can try the shipped ID before expired values and distinct fallbacks. A manual catalog refresh cannot overwrite the verified map. Validated reads save their winning ID atomically. If an operation has changed, a limited discovery pass may supply a new candidate. Per-operation markers next to the cache limit automatic discovery to once every 15 minutes, including failed attempts. Discovery stops on a throttle, challenge or authentication error. Other CLI commands retain their normal pagination and retry behavior.
 
-Refresh on demand:
+The runtime and baseline updater share a scanner for the classic client, including scripts loaded separately for Lists, Bookmarks and Home. Automatic capture repair saves a discovered candidate only after a successful read. The manual command below reports the operations found in public scripts under `refresh.found` and those retaining previous values or defaults under `refresh.unchanged`. A missing page or an unrelated script can lead to a fallback document within the existing limits. A verification prompt ends discovery. Conflicting declarations leave the previous mapping intact. Finding an ID does not establish that X will accept it.
 
 ```bash
-bird query-ids --fresh
+bird query-ids --fresh --json
 ```
 
 Exit codes:
@@ -393,7 +462,7 @@ pnpm run lint
 This repository is the maintained source used by X Intelligence. Use Node 24.18.0 and pnpm 10 explicitly so local builds use the same lockfile semantics as CI:
 
 ```bash
-cd /home/codiox/dev/bird
+cd /home/codiox/Dev/bird
 fnm exec --using=24.18.0 corepack pnpm@10 install --frozen-lockfile
 fnm exec --using=24.18.0 corepack pnpm@10 run lint
 fnm exec --using=24.18.0 corepack pnpm@10 test
@@ -401,9 +470,11 @@ fnm exec --using=24.18.0 corepack pnpm@10 run build:dist
 fnm exec --using=24.18.0 corepack pnpm@10 pack
 ```
 
+Use a clean source checkout at the archive's pinned Bird revision. Record the full `git rev-parse HEAD` and SHA-256 of the inspected tarball (`sha256sum <tarball>`); a package version by itself does not identify fork-only changes. Do not compile into the running service's linked checkout during isolated verification. Build and package in a separate checkout, then verify `profile --help`, `whoami --help`, `bookmarks --help`, and `likes --help` (including `--capture-page`).
+
 Inspect the generated tarball before installing it. A release package must contain `package.json`, `dist/cli.js`, required `dist/` assets, `README.md`, `CHANGELOG.md`, and `LICENSE`; its metadata must name this Codnova repository and declare the `bird` binary. Install only an inspected local tarball into the intended npm prefix. If installation or validation fails, leave collection paused and repair the local tarball/build; do not silently fall back to a public npm package.
 
-X Intelligence invokes Bird through `/home/codiox/.local/bin/bird`, a credential-loading wrapper that delegates to `/home/codiox/.npm-global/bin/bird`. The wrapper, `/home/codiox/.config/bird`, its personal credential file, and Bird's query-ID cache are not uninstall targets. Verify `bird --version` through the delegated executable and wrapper after any replacement. Do not capture or persist `bird check` output because it includes credential prefixes.
+Test the pinned `dist/cli.js` entry point with the archive's offline contract suite before enabling collection. Legacy standalone installations may retain a personal credential wrapper and query-ID cache. Keep these separate from the archive launcher's credentials and never log authentication data.
 
 ## Notes
 

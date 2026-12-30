@@ -83,6 +83,27 @@ describe('TwitterClient getUserTweets', () => {
     global.fetch = mockFetch as unknown as typeof fetch;
   });
 
+  it('never sends a reply comparison without a metered page and a stable ID', async () => {
+    const ordinary = new TwitterClient({ cookies: validCookies });
+    const capture = new TwitterClient({ cookies: validCookies, captureMode: true });
+    const comparison = { capturePage: true, includeReplies: true };
+    expect((await ordinary.getUserTweets('12345', 20, comparison)).success).toBe(false);
+    expect((await capture.getUserTweets('12345', 20, { includeReplies: true })).success).toBe(false);
+    expect((await capture.getUserTweets('name', 20, comparison)).success).toBe(false);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a reply timeline for another account and keeps the comparison marker', async () => {
+    const envelope = makeTimelineResponse([makeTweetResult('42', 'reply')], 'next');
+    Object.assign(envelope.data.user.result, { rest_id: '54321' });
+    mockFetch.mockResolvedValueOnce(Response.json(envelope));
+    const client = new TwitterClient({ cookies: validCookies, captureMode: true });
+    const result = await client.getUserTweets('12345', 20, { capturePage: true, includeReplies: true });
+    expect(result).toMatchObject({ success: false, pageOutcome: 'invalid', timelineVariant: 'UserTweetsAndReplies' });
+    expect(result.tweets).toBeUndefined();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('fetches and parses user tweets', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,

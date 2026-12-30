@@ -1,3 +1,10 @@
+import {
+  captureReadFailure,
+  captureTimelinePage,
+  classifyReadError,
+  readHttpFailure,
+  requiredReadFailure,
+} from './capture-page.js';
 // ABOUTME: Mixin for Twitter Lists GraphQL operations.
 // ABOUTME: Provides methods to fetch user's owned lists, memberships, and list timelines.
 
@@ -9,6 +16,8 @@ import type { GraphqlTweetResult, ListsResult, SearchResult, TweetData, TwitterL
 import { extractCursorFromInstructions, parseTweetsFromInstructions } from './twitter-client-utils.js';
 
 const QUERY_UNSPECIFIED_REGEX = /query:\s*unspecified/i;
+
+const NUMERIC_LIST_ID = /^\d+$/;
 
 function isQueryIdMismatch(errors: Array<{ message?: string }>): boolean {
   return errors.some((error) => QUERY_UNSPECIFIED_REGEX.test(error.message ?? ''));
@@ -120,8 +129,7 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
     }
 
     private async getListTimelineQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('ListLatestTweetsTimeline');
-      return Array.from(new Set([primary, '2TemLyqrMpTeAmysdbnVqw']));
+      return this.readQueryIds('ListLatestTweetsTimeline', ['2TemLyqrMpTeAmysdbnVqw']);
     }
 
     /**
@@ -354,7 +362,7 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
       limit: number,
       options: TimelinePaginationOptions = {},
     ): Promise<SearchResult> {
-      const features = buildListsFeatures();
+      const features = buildListsFeatures(options.capturePage);
       const pageSize = 20;
       const seen = new Set<string>();
       const tweets: TweetData[] = [];
@@ -388,20 +396,47 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
               headers: this.getHeaders(),
             });
 
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                return failure;
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
+
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
               continue;
             }
 
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
+            }
+
             if (!response.ok) {
               const text = await response.text();
-              return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+              return {
+                success: false as const,
+                error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                had404: false,
+              };
             }
 
             const data = (await response.json()) as {
               data?: {
                 list?: {
+                  id_str?: string;
+                  rest_id?: string;
+                  id?: string;
                   tweets_timeline?: {
                     timeline?: {
                       instructions?: Array<{
@@ -422,11 +457,58 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
               errors?: Array<{ message: string }>;
             };
 
+            if (options.capturePage) {
+              const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
+              if (failure) {
+                return failure;
+              } else {
+                const observed = data.data?.list;
+                // The optional GraphQL node ID can be opaque. Check every
+                // supplied numeric identity before admitting posts or cursors.
+                const id = observed?.id;
+                if (
+                  (observed?.id_str !== undefined && observed.id_str !== listId) ||
+                  (observed?.rest_id !== undefined && observed.rest_id !== listId) ||
+                  (id !== undefined && NUMERIC_LIST_ID.test(id) && id !== listId)
+                ) {
+                  return {
+                    success: false as const,
+                    error: 'List identity mismatch',
+                    errorCode: 'identity_conflict' as const,
+                    had404: false,
+                  };
+                }
+                const captureResult = captureTimelinePage(
+                  data.data?.list?.tweets_timeline?.timeline?.instructions,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw },
+                  undefined,
+                  data.errors,
+                  data,
+                );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('ListLatestTweetsTimeline', queryId);
+                }
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
+            }
+
             if (data.errors && data.errors.length > 0) {
               return {
                 success: false as const,
                 error: data.errors.map((e) => e.message).join(', '),
-                had404: had404 || isQueryIdMismatch(data.errors),
+                had404: isQueryIdMismatch(data.errors),
               };
             }
 
@@ -437,6 +519,9 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
             return { success: true as const, tweets: pageTweets, cursor: nextCursor, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -449,15 +534,29 @@ export function withLists<TBase extends AbstractConstructor<TwitterClientBase>>(
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('ListLatestTweetsTimeline');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        if (!page.success) {
+          return captureReadFailure(page);
+        }
+        if ('captureResult' in page && page.captureResult) {
+          return page.captureResult;
+        }
+        return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {

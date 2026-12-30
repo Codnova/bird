@@ -19,6 +19,7 @@ export type CursorPaginationResult<T> =
       success: false;
       error: string;
       items?: T[];
+      pageOutcome?: 'stalled';
       nextCursor?: string;
     };
 
@@ -32,6 +33,7 @@ export async function paginateCursor<T>(opts: {
 }): Promise<CursorPaginationResult<T>> {
   const { maxPages, pageDelayMs = 1000 } = opts;
   const seen = new Set<string>();
+  const visitedCursors = new Set<string>();
   const items: T[] = [];
   let cursor: string | undefined = opts.cursor;
   let pagesFetched = 0;
@@ -41,12 +43,15 @@ export async function paginateCursor<T>(opts: {
       await opts.sleep(pageDelayMs);
     }
 
+    if (cursor) {
+      visitedCursors.add(cursor);
+    }
     const page = await opts.fetchPage(cursor);
     if (!page.success) {
       if (items.length > 0) {
         return { success: false, error: page.error, items, nextCursor: cursor };
       }
-      return page;
+      return cursor ? { ...page, nextCursor: cursor } : page;
     }
     pagesFetched += 1;
 
@@ -60,8 +65,11 @@ export async function paginateCursor<T>(opts: {
     }
 
     const pageCursor = page.cursor;
-    if (!pageCursor || pageCursor === cursor) {
+    if (!pageCursor) {
       return { success: true, items, nextCursor: undefined };
+    }
+    if (visitedCursors.has(pageCursor)) {
+      return { success: false, items, pageOutcome: 'stalled', error: 'Pagination stalled: repeated cursor' };
     }
 
     if (maxPages !== undefined && pagesFetched >= maxPages) {

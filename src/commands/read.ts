@@ -1,4 +1,5 @@
 import type { Command } from 'commander';
+import { captureMetrics, safeCaptureError } from '../cli/capture-page.js';
 import { parsePaginationFlags } from '../cli/pagination.js';
 import type { CliContext } from '../cli/shared.js';
 import { formatStatsLine } from '../lib/output.js';
@@ -17,6 +18,7 @@ export function registerReadCommands(program: Command, ctx: CliContext): void {
       const opts = program.opts();
       const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
       const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
+      const captureRead = process.env.BIRD_CAPTURE_METRICS === '1' && Boolean(cmdOpts.json || cmdOpts.jsonFull);
 
       const tweetId = ctx.extractTweetId(tweetIdOrUrl);
 
@@ -27,22 +29,45 @@ export function registerReadCommands(program: Command, ctx: CliContext): void {
       }
 
       if (!cookies.authToken || !cookies.ct0) {
+        if (captureRead) {
+          console.log(
+            JSON.stringify({
+              ...safeCaptureError('Missing required credentials', 'auth'),
+              ...captureMetrics(0, 'auth'),
+            }),
+          );
+          process.exitCode = 1;
+          return;
+        }
         console.error(`${ctx.p('err')}Missing required credentials`);
         process.exit(1);
       }
 
-      const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+      const client = new TwitterClient({
+        cookies,
+        timeoutMs,
+        quoteDepth,
+        ...(captureRead ? { captureMode: true } : {}),
+      });
       const includeRaw = cmdOpts.jsonFull ?? false;
-      const result = await client.getTweet(tweetId, { includeRaw });
+      const result = await client.getTweet(tweetId, { includeRaw, ...(captureRead ? { captureRead } : {}) });
 
       if (result.success && result.tweet) {
         if (cmdOpts.json || cmdOpts.jsonFull) {
-          console.log(JSON.stringify(result.tweet, null, 2));
+          console.log(
+            JSON.stringify({ ...result.tweet, ...(captureRead ? captureMetrics(client, 'complete') : {}) }, null, 2),
+          );
         } else {
           ctx.printTweets([result.tweet], { showSeparator: false });
           console.log(formatStatsLine(result.tweet, ctx.getOutput()));
         }
       } else {
+        if (captureRead) {
+          const failure = safeCaptureError(result.error ?? 'Tweet unavailable', result.errorCode);
+          console.log(JSON.stringify({ ...failure, ...captureMetrics(client, failure.errorCode) }));
+          process.exitCode = 1;
+          return;
+        }
         console.error(`${ctx.p('err')}Failed to read tweet: ${result.error}`);
         process.exit(1);
       }
@@ -120,7 +145,7 @@ export function registerReadCommands(program: Command, ctx: CliContext): void {
 
         if (!result.success) {
           console.error(`${ctx.p('err')}Failed to fetch replies: ${result.error}`);
-          process.exit(1);
+          process.exitCode = 1;
         }
       },
     );
@@ -240,7 +265,7 @@ export function registerReadCommands(program: Command, ctx: CliContext): void {
         const isJson = Boolean(cmdOpts.json || cmdOpts.jsonFull);
         if (result.tweets) {
           ctx.printTweetsResult(
-            { tweets: finalTweets as TweetData[], nextCursor: result.nextCursor },
+            { tweets: finalTweets, nextCursor: result.nextCursor, pageOutcome: result.pageOutcome },
             {
               json: isJson,
               usePagination: pagination.usePagination,
@@ -258,7 +283,7 @@ export function registerReadCommands(program: Command, ctx: CliContext): void {
 
         if (!result.success) {
           console.error(`${ctx.p('err')}Failed to fetch thread: ${result.error}`);
-          process.exit(1);
+          process.exitCode = 1;
         }
       },
     );

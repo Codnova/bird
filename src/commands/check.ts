@@ -1,5 +1,6 @@
 import type { Command } from 'commander';
 import type { CliContext } from '../cli/shared.js';
+import { isCollectorMode } from '../lib/collector-session.js';
 
 export function registerCheckCommand(program: Command, ctx: CliContext): void {
   program
@@ -13,13 +14,13 @@ export function registerCheckCommand(program: Command, ctx: CliContext): void {
       console.log('─'.repeat(40));
 
       if (cookies.authToken) {
-        console.log(`${ctx.p('ok')}auth_token: ${cookies.authToken.slice(0, 10)}...`);
+        console.log(`${ctx.p('ok')}auth_token: present`);
       } else {
         console.log(`${ctx.p('err')}auth_token: not found`);
       }
 
       if (cookies.ct0) {
-        console.log(`${ctx.p('ok')}ct0: ${cookies.ct0.slice(0, 10)}...`);
+        console.log(`${ctx.p('ok')}ct0: present`);
       } else {
         console.log(`${ctx.p('err')}ct0: not found`);
       }
@@ -35,6 +36,12 @@ export function registerCheckCommand(program: Command, ctx: CliContext): void {
         }
       }
 
+      if (isCollectorMode()) {
+        if (!cookies.authToken || !cookies.ct0) {
+          process.exitCode = 1;
+        }
+        return;
+      }
       if (cookies.authToken && cookies.ct0) {
         console.log(`\n${ctx.p('ok')}Ready to tweet!`);
       } else {

@@ -1,13 +1,27 @@
+import {
+  type CaptureOptions,
+  captureReadFailure,
+  captureTimelinePage,
+  classifyReadError,
+  isQueryCompatibilityError,
+  readErrorCode,
+  readHttpFailure,
+  requiredReadFailure,
+} from './capture-page.js';
+import { isCollectorMode } from './collector-session.js';
+import { normalizeHandle } from './normalize-handle.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import { buildBookmarksFeatures, buildLikesFeatures } from './twitter-client-features.js';
-import type { GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
+import type { ErrorCode, GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
 import { extractCursorFromInstructions, parseTweetsFromInstructions } from './twitter-client-utils.js';
 
 /** Options for timeline fetch methods */
-export interface TimelineFetchOptions {
+export interface TimelineFetchOptions extends CaptureOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
+  /** Optional expected signed-in account handle for Likes and bookmark captures. */
+  ownerHandle?: string;
 }
 
 /** Options for paged timeline fetch methods */
@@ -26,6 +40,25 @@ export interface TwitterClientTimelineMethods {
   getAllBookmarkFolderTimeline(folderId: string, options?: TimelinePaginationOptions): Promise<SearchResult>;
 }
 
+type Owner = NonNullable<SearchResult['owner']>;
+type MembershipPage =
+  | { success: true; captureResult?: SearchResult }
+  | { success: false; error: string; errorCode?: ErrorCode; graphqlFailure?: true };
+
+function membershipResult(page: MembershipPage, owner: Owner): SearchResult {
+  if (!page.success) {
+    return captureReadFailure(page);
+  }
+  const result = page.captureResult;
+  if (!result) {
+    return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+  }
+  // Even on an invalid page the archive can retain trusted positive observations.
+  return result.success || result.tweets?.length || result.contextTweets?.length || result.unavailablePostIds?.length
+    ? { ...result, owner }
+    : result;
+}
+
 export function withTimelines<TBase extends AbstractConstructor<TwitterClientBase>>(
   Base: TBase,
 ): Mixin<TBase, TwitterClientTimelineMethods> {
@@ -36,7 +69,7 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
     }
 
     private logBookmarksDebug(message: string, data?: Record<string, unknown>): void {
-      if (process.env.BIRD_DEBUG_BOOKMARKS !== '1') {
+      if (isCollectorMode() || process.env.BIRD_DEBUG_BOOKMARKS !== '1') {
         return;
       }
       if (data) {
@@ -47,18 +80,15 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
     }
 
     private async getBookmarksQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('Bookmarks');
-      return Array.from(new Set([primary, 'RV1g3b8n_SGOHwkqKYSCFw', 'tmd4ifV8RHltzn8ymGg1aw']));
+      return this.readQueryIds('Bookmarks', ['RV1g3b8n_SGOHwkqKYSCFw', 'tmd4ifV8RHltzn8ymGg1aw']);
     }
 
     private async getBookmarkFolderQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('BookmarkFolderTimeline');
-      return Array.from(new Set([primary, 'KJIQpsvxrTfRIlbaRIySHQ']));
+      return this.readQueryIds('BookmarkFolderTimeline', ['KJIQpsvxrTfRIlbaRIySHQ']);
     }
 
     private async getLikesQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('Likes');
-      return Array.from(new Set([primary, 'JR2gceKucIKcVNB_9JkhsA']));
+      return this.readQueryIds('Likes', ['JR2gceKucIKcVNB_9JkhsA']);
     }
 
     /**
@@ -83,12 +113,35 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
       return this.getLikesPaged(Number.POSITIVE_INFINITY, options);
     }
 
-    private async getLikesPaged(limit: number, options: TimelinePaginationOptions = {}): Promise<SearchResult> {
+    private async timelineOwner(
+      options: TimelineFetchOptions,
+    ): Promise<{ success: true; owner: Owner } | Extract<SearchResult, { success: false }>> {
       const userResult = await this.getCurrentUser();
+      const identityFailure = (error: string, errorCode: ErrorCode) => ({
+        success: false as const,
+        error,
+        errorCode,
+        ...(options.capturePage ? { pageOutcome: 'invalid' as const } : {}),
+      });
       if (!userResult.success || !userResult.user) {
-        return { success: false, error: userResult.error ?? 'Could not determine current user' };
+        return identityFailure(
+          userResult.error ?? 'Could not determine current user',
+          userResult.errorCode ?? 'upstream',
+        );
       }
-      const userId = userResult.user.id;
+      const expected = options.ownerHandle === undefined ? undefined : normalizeHandle(options.ownerHandle);
+      if (expected === null || (expected && expected.toLowerCase() !== userResult.user.username.toLowerCase())) {
+        return identityFailure('Authenticated account does not match configured owner', 'access_denied');
+      }
+      return { success: true, owner: { id: userResult.user.id, handle: userResult.user.username } };
+    }
+
+    private async getLikesPaged(limit: number, options: TimelinePaginationOptions = {}): Promise<SearchResult> {
+      const identity = await this.timelineOwner(options);
+      if (!identity.success) {
+        return identity;
+      }
+      const userId = identity.owner.id;
       const features = buildLikesFeatures();
       const pageSize = 20;
       const seen = new Set<string>();
@@ -126,21 +179,45 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
               headers: this.getHeaders(),
             });
 
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                return failure;
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
+
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
               continue;
             }
 
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
+            }
             if (!response.ok) {
               const text = await response.text();
-              return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+              return {
+                success: false as const,
+                error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                had404: false,
+              };
             }
 
             const data = (await response.json()) as {
               data?: {
                 user?: {
                   result?: {
+                    rest_id?: string;
                     timeline?: {
                       timeline?: {
                         instructions?: Array<{
@@ -163,15 +240,56 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
             };
 
             const instructions = data.data?.user?.result?.timeline?.timeline?.instructions;
-            if (data.errors && data.errors.length > 0) {
-              const message = data.errors.map((e) => e.message).join(', ');
-              if (!instructions) {
-                if (message.includes('Query: Unspecified')) {
-                  lastError = message;
-                  continue;
-                }
-                return { success: false as const, error: message, had404 };
+            const failure = options.capturePage ? requiredReadFailure(data.errors) : undefined;
+            if (failure?.had404 && this.captureTransport) {
+              had404 = true;
+              lastError = failure.error;
+              continue;
+            }
+            if (failure) {
+              return failure;
+            }
+            const returnedId = data.data?.user?.result?.rest_id;
+            if (returnedId !== undefined && returnedId !== userId) {
+              return {
+                success: false as const,
+                error: 'Authenticated account does not match Likes response',
+                errorCode: 'access_denied' as const,
+                had404: false,
+              };
+            }
+            if (options.capturePage) {
+              const captureResult = captureTimelinePage(
+                instructions,
+                pageCursor,
+                {
+                  quoteDepth: this.quoteDepth,
+                  includeRaw,
+                },
+                'likes',
+                data.errors,
+                data,
+              );
+              if (captureResult.success) {
+                await this.captureTransport?.remember('Likes', queryId);
               }
+              return {
+                success: true as const,
+                tweets: captureResult.tweets ?? [],
+                cursor: captureResult.nextCursor,
+                captureResult,
+                had404,
+              };
+            }
+            if (data.errors?.length) {
+              const error = data.errors.map((e) => e.message).join(', ');
+              const errorCode = readErrorCode(data.errors);
+              if (errorCode === 'upstream' && isQueryCompatibilityError(data.errors)) {
+                lastError = error;
+                had404 = true;
+                continue;
+              }
+              return { success: false as const, error, errorCode, had404: false };
             }
             const pageTweets = parseTweetsFromInstructions(instructions, { quoteDepth: this.quoteDepth, includeRaw });
             const extractedCursor = extractCursorFromInstructions(instructions);
@@ -179,6 +297,9 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
             return { success: true as const, tweets: pageTweets, cursor: extractedCursor, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -190,26 +311,31 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
         if (firstAttempt.success) {
           return firstAttempt;
         }
-        const shouldRefresh =
-          firstAttempt.had404 ||
-          (typeof firstAttempt.error === 'string' && firstAttempt.error.includes('Query: Unspecified'));
-        if (shouldRefresh) {
-          await this.refreshQueryIds();
+        if (firstAttempt.had404) {
+          const failure = await this.refreshReadQueryIds('Likes');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        return membershipResult(page, identity.owner);
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {
         const pageCount = unlimited ? pageSize : Math.min(pageSize, limit - tweets.length);
         const page = await fetchWithRefresh(pageCount, cursor);
         if (!page.success) {
-          return { success: false, error: page.error };
+          return { success: false, error: page.error, errorCode: 'errorCode' in page ? page.errorCode : undefined };
         }
         pagesFetched += 1;
 
@@ -295,16 +421,38 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
               pageCount,
               hasCursor: Boolean(pageCursor),
             });
-            const response = await this.fetchWithRetry(url, {
+            const response = await (options.capturePage
+              ? this.fetchWithTimeout.bind(this)
+              : this.fetchWithRetry.bind(this))(url, {
               method: 'GET',
               headers: this.getHeaders(),
             });
+
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                return failure;
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
 
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
               this.logBookmarksDebug('bookmarks 404', { queryId });
               continue;
+            }
+
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
             }
 
             if (!response.ok) {
@@ -314,7 +462,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                 status: response.status,
                 body: text.slice(0, 200),
               });
-              return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+              return {
+                success: false as const,
+                error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                had404: false,
+              };
             }
 
             const data = (await response.json()) as {
@@ -339,6 +491,35 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
             };
 
             const instructions = data.data?.bookmark_timeline_v2?.timeline?.instructions;
+            if (options.capturePage) {
+              const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
+              if (failure) {
+                return failure;
+              }
+              const captureResult = captureTimelinePage(
+                instructions,
+                pageCursor,
+                { quoteDepth: this.quoteDepth, includeRaw },
+                'bookmarks',
+                data.errors,
+                data,
+              );
+              if (captureResult.success) {
+                await this.captureTransport?.remember('Bookmarks', queryId);
+              }
+              return {
+                success: true as const,
+                tweets: captureResult.tweets ?? [],
+                cursor: captureResult.nextCursor,
+                had404,
+                captureResult,
+              };
+            }
             const pageTweets = parseTweetsFromInstructions(instructions, { quoteDepth: this.quoteDepth, includeRaw });
             const nextCursor = extractCursorFromInstructions(instructions);
 
@@ -359,6 +540,9 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
             return { success: true as const, tweets: pageTweets, cursor: nextCursor, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
             this.logBookmarksDebug('bookmarks request error', { queryId, error: lastError });
           }
         }
@@ -372,15 +556,27 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('Bookmarks');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const identity = await this.timelineOwner(options);
+        if (!identity.success) {
+          return identity;
+        }
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        return membershipResult(page, identity.owner);
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {
@@ -462,16 +658,38 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                 hasCursor: Boolean(pageCursor),
                 includeCount: Object.hasOwn(variables, 'count'),
               });
-              const response = await this.fetchWithRetry(url, {
+              const response = await (options.capturePage
+                ? this.fetchWithTimeout.bind(this)
+                : this.fetchWithRetry.bind(this))(url, {
                 method: 'GET',
                 headers: this.getHeaders(),
               });
+
+              if (options.capturePage && !response.ok) {
+                const failure = await readHttpFailure(response);
+                if (!failure.had404) {
+                  return failure;
+                }
+                had404 = true;
+                lastError = `HTTP ${response.status}`;
+                continue;
+              }
 
               if (response.status === 404) {
                 had404 = true;
                 lastError = `HTTP ${response.status}`;
                 this.logBookmarksDebug('bookmark folder 404', { queryId });
                 continue;
+              }
+
+              if ([401, 403, 429].includes(response.status)) {
+                const error = `HTTP ${response.status}`;
+                return {
+                  success: false as const,
+                  error,
+                  errorCode: classifyReadError(error, response.status),
+                  had404: false,
+                };
               }
 
               if (!response.ok) {
@@ -481,7 +699,11 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
                   status: response.status,
                   body: text.slice(0, 200),
                 });
-                return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+                return {
+                  success: false as const,
+                  error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                  had404: false,
+                };
               }
 
               const data = (await response.json()) as {
@@ -506,6 +728,35 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
               };
 
               const instructions = data.data?.bookmark_collection_timeline?.timeline?.instructions;
+              if (options.capturePage) {
+                const failure = requiredReadFailure(data.errors);
+                if (failure?.had404 && this.captureTransport) {
+                  had404 = true;
+                  lastError = failure.error;
+                  continue;
+                }
+                if (failure) {
+                  return failure;
+                }
+                const captureResult = captureTimelinePage(
+                  instructions,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw },
+                  'bookmarks',
+                  data.errors,
+                  data,
+                );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('BookmarkFolderTimeline', queryId);
+                }
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
               const pageTweets = parseTweetsFromInstructions(instructions, { quoteDepth: this.quoteDepth, includeRaw });
               const nextCursor = extractCursorFromInstructions(instructions);
 
@@ -526,6 +777,9 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
               return { success: true as const, tweets: pageTweets, cursor: nextCursor, had404 };
             } catch (error) {
               lastError = error instanceof Error ? error.message : String(error);
+              if (options.capturePage) {
+                return { success: false as const, error: lastError, had404: false };
+              }
               this.logBookmarksDebug('bookmark folder request error', { queryId, error: lastError });
             }
           }
@@ -555,15 +809,27 @@ export function withTimelines<TBase extends AbstractConstructor<TwitterClientBas
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('BookmarkFolderTimeline');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const identity = await this.timelineOwner(options);
+        if (!identity.success) {
+          return identity;
+        }
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        return membershipResult(page, identity.owner);
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {

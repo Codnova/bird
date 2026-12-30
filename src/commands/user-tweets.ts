@@ -1,8 +1,11 @@
 import type { Command } from 'commander';
+import { printCaptureFailure, printCaptureResult } from '../cli/capture-page.js';
 import { parseNonNegativeIntFlag, parsePositiveIntFlag } from '../cli/pagination.js';
 import type { CliContext } from '../cli/shared.js';
 import { normalizeHandle } from '../lib/normalize-handle.js';
 import { TwitterClient } from '../lib/twitter-client.js';
+
+const USER_ID = /^[1-9][0-9]{0,29}$/;
 
 export function registerUserTweetsCommand(program: Command, ctx: CliContext): void {
   const formatExample = (cmd: string, desc: string): string =>
@@ -16,6 +19,13 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
     .option('--max-pages <number>', 'Stop after N pages (max: 10)')
     .option('--delay <ms>', 'Delay in ms between page fetches', '1000')
     .option('--cursor <string>', 'Resume pagination from a cursor')
+    .option('--user-id <id>', 'Use a previously resolved numeric account ID for --capture-page')
+    .option('--capture-page', 'Fetch exactly one whole upstream page with explicit JSON outcome')
+    .option('--include-replies', 'Read one combined posts and replies page (requires --capture-page and --user-id)')
+    .option(
+      '--replies-only',
+      'Read one Replies tab page with replyPostIds and conversation context (requires --capture-page and --user-id)',
+    )
     .option('--json', 'Output as JSON')
     .option('--json-full', 'Output as JSON with full raw API response in _raw field')
     .addHelpText(
@@ -38,6 +48,10 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           maxPages?: string;
           delay?: string;
           cursor?: string;
+          capturePage?: boolean;
+          includeReplies?: boolean;
+          repliesOnly?: boolean;
+          userId?: string;
           json?: boolean;
           jsonFull?: boolean;
         },
@@ -45,6 +59,7 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
         const opts = program.opts();
         const timeoutMs = ctx.resolveTimeoutFromOptions(opts);
         const quoteDepth = ctx.resolveQuoteDepthFromOptions(opts);
+        const capturePage = Boolean(cmdOpts.capturePage);
         const count = Number.parseInt(cmdOpts.count || '20', 10);
 
         const maxPagesParsed = parsePositiveIntFlag(cmdOpts.maxPages, '--max-pages');
@@ -60,6 +75,27 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           process.exit(2);
         }
         const pageDelayMs = delayParsed.value;
+
+        if (cmdOpts.userId !== undefined && (!capturePage || !USER_ID.test(cmdOpts.userId))) {
+          console.error(`${ctx.p('err')}--user-id requires --capture-page and a positive numeric ID.`);
+          process.exitCode = 2;
+          return;
+        }
+        if (cmdOpts.includeReplies && cmdOpts.repliesOnly) {
+          console.error(`${ctx.p('err')}Choose either --include-replies or --replies-only.`);
+          process.exitCode = 2;
+          return;
+        }
+        const variant = cmdOpts.repliesOnly
+          ? '--replies-only'
+          : cmdOpts.includeReplies
+            ? '--include-replies'
+            : undefined;
+        if (variant && (!capturePage || !cmdOpts.userId)) {
+          console.error(`${ctx.p('err')}${variant} requires --capture-page and --user-id.`);
+          process.exitCode = 2;
+          return;
+        }
 
         // Validate inputs
         if (!Number.isFinite(count) || count <= 0) {
@@ -94,16 +130,29 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
         }
 
         if (!cookies.authToken || !cookies.ct0) {
+          if (capturePage) {
+            printCaptureFailure('Missing required credentials', 'auth');
+            return;
+          }
           console.error(`${ctx.p('err')}Missing required credentials`);
           process.exit(1);
         }
 
-        const client = new TwitterClient({ cookies, timeoutMs, quoteDepth });
+        const client = new TwitterClient({
+          cookies,
+          timeoutMs,
+          quoteDepth,
+          ...(capturePage ? { captureMode: true } : {}),
+        });
 
-        // Look up user ID from username
-        console.error(`${ctx.p('info')}Looking up @${username}...`);
-        const userLookup = await client.getUserIdByUsername(username);
+        const userLookup = cmdOpts.userId
+          ? { success: true as const, userId: cmdOpts.userId, username, name: undefined }
+          : await client.getUserIdByUsername(username);
         if (!userLookup.success || !userLookup.userId) {
+          if (capturePage) {
+            printCaptureFailure(userLookup.error ?? 'Profile unavailable', userLookup.errorCode, client);
+            return;
+          }
           console.error(`${ctx.p('err')}${userLookup.error || `Could not find user @${username}`}`);
           process.exit(1);
         }
@@ -120,8 +169,15 @@ export function registerUserTweetsCommand(program: Command, ctx: CliContext): vo
           maxPages,
           cursor: cmdOpts.cursor,
           pageDelayMs,
+          capturePage,
+          ...(cmdOpts.includeReplies ? { includeReplies: true } : {}),
+          ...(cmdOpts.repliesOnly ? { repliesOnly: true } : {}),
         });
 
+        if (capturePage) {
+          printCaptureResult(result, client);
+          return;
+        }
         if (result.success) {
           const isJson = Boolean(cmdOpts.json || cmdOpts.jsonFull);
           ctx.printTweetsResult(result, {

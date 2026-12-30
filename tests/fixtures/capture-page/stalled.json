@@ -1,0 +1,41 @@
+{
+  "tweets": [
+    {
+      "id": "101",
+      "text": "synthetic post 101",
+      "createdAt": "Thu Nov 06 12:00:00 +0000 2026",
+      "author": {
+        "username": "fixture",
+        "name": "Fixture"
+      },
+      "authorId": "100",
+      "_raw": {
+        "rest_id": "101",
+        "legacy": {
+          "full_text": "synthetic post 101",
+          "created_at": "Thu Nov 06 12:00:00 +0000 2026"
+        },
+        "core": {
+          "user_results": {
+            "result": {
+              "rest_id": "100",
+              "legacy": {
+                "screen_name": "fixture",
+                "name": "Fixture"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "nextCursor": "prior",
+  "pageOutcome": "stalled",
+  "pageDiagnostic": {
+    "reason": "repeated_cursor",
+    "instructionCount": 1,
+    "entryCount": 2,
+    "unknownEntryCount": 0,
+    "bottomCursorCount": 1
+  }
+}

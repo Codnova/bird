@@ -1,3 +1,11 @@
+import {
+  type CaptureOptions,
+  captureReadFailure,
+  captureTimelinePage,
+  classifyReadError,
+  readHttpFailure,
+  requiredReadFailure,
+} from './capture-page.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
 import { buildSearchFeatures } from './twitter-client-features.js';
@@ -7,7 +15,7 @@ import { extractCursorFromInstructions, parseTweetsFromInstructions } from './tw
 const RAW_QUERY_MISSING_REGEX = /must be defined/i;
 
 /** Options for search methods */
-export interface SearchFetchOptions {
+export interface SearchFetchOptions extends CaptureOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
 }
@@ -109,10 +117,33 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               body: JSON.stringify({ features, queryId }),
             });
 
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (!failure.had404) {
+                const retry = failure.compatibilityFailure && [400, 422].includes(response.status);
+                if (!retry || !this.captureTransport) {
+                  return { ...failure, had404: retry };
+                }
+              }
+              had404 = true;
+              lastError = `HTTP ${response.status}`;
+              continue;
+            }
+
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
               continue;
+            }
+
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
             }
 
             if (!response.ok) {
@@ -122,7 +153,7 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               return {
                 success: false as const,
                 error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-                had404: had404 || shouldRefreshQueryIds,
+                had404: shouldRefreshQueryIds,
               };
             }
 
@@ -169,6 +200,37 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               errors?: Array<{ message: string; extensions?: { code?: string } }>;
             };
 
+            if (options.capturePage) {
+              const failure = requiredReadFailure(data.errors);
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
+              if (failure) {
+                return failure;
+              } else {
+                const captureResult = captureTimelinePage(
+                  data.data?.search_by_raw_query?.search_timeline?.timeline?.instructions,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw },
+                  'search',
+                  data.errors,
+                  data,
+                );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember('SearchTimeline', queryId);
+                }
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
+            }
+
             if (data.errors && data.errors.length > 0) {
               const shouldRefreshQueryIds = data.errors.some(
                 (error) => error?.extensions?.code === 'GRAPHQL_VALIDATION_FAILED',
@@ -176,7 +238,7 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
               return {
                 success: false as const,
                 error: data.errors.map((e) => e.message).join(', '),
-                had404: had404 || shouldRefreshQueryIds,
+                had404: shouldRefreshQueryIds,
               };
             }
 
@@ -187,6 +249,9 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
             return { success: true as const, tweets: pageTweets, cursor: nextCursor, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -199,15 +264,29 @@ export function withSearch<TBase extends AbstractConstructor<TwitterClientBase>>
           return firstAttempt;
         }
         if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+          const failure = await this.refreshReadQueryIds('SearchTimeline');
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        if (!page.success) {
+          return captureReadFailure(page);
+        }
+        if ('captureResult' in page && page.captureResult) {
+          return page.captureResult;
+        }
+        return { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+      }
 
       const unlimited = limit === Number.POSITIVE_INFINITY;
       while (unlimited || tweets.length < limit) {

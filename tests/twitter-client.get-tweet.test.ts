@@ -18,6 +18,84 @@ describe('TwitterClient getTweet', () => {
     global.fetch = mockFetch;
   });
 
+  const wrappedTweet = (id: string) => ({
+    __typename: 'TweetWithVisibilityResults',
+    tweet: {
+      rest_id: id,
+      legacy: { full_text: 'Wrapped post', conversation_id_str: '1' },
+      core: { user_results: { result: { legacy: { screen_name: 'author' } } } },
+    },
+  });
+
+  it('reads a wrapped direct result and retains its raw tweet', async () => {
+    const result = wrappedTweet('123');
+    mockFetch.mockResolvedValueOnce(Response.json({ data: { tweetResult: { result } } }));
+    const client = new TwitterClient({ cookies: validCookies });
+    const found = await client.getTweet('123', { includeRaw: true });
+    expect(found).toMatchObject({ success: true, tweet: { id: '123', _raw: result.tweet } });
+  });
+
+  it('in capture mode, rejects conflicting authors before selecting the focal result', async () => {
+    const result = (authorId: string) => {
+      const wrapper = wrappedTweet('123');
+      const user = wrapper.tweet.core.user_results.result;
+      return {
+        ...wrapper,
+        tweet: { ...wrapper.tweet, core: { user_results: { result: { ...user, rest_id: authorId } } } },
+      };
+    };
+    mockFetch.mockResolvedValueOnce(
+      Response.json({
+        data: {
+          tweetResult: { result: result('100') },
+          threaded_conversation_with_injections_v2: {
+            instructions: [{ entries: [{ content: { itemContent: { tweet_results: { result: result('200') } } } }] }],
+          },
+        },
+      }),
+    );
+    const client = new TwitterClient({ cookies: validCookies });
+    expect(await client.getTweet('123', { captureRead: true })).toMatchObject({
+      success: false,
+      errorCode: 'identity_conflict',
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('in capture mode, stops on a verified challenge during the fallback for a 404', async () => {
+    mockFetch.mockResolvedValueOnce(new Response('', { status: 404 })).mockResolvedValueOnce(
+      Response.json(
+        {
+          errors: [{ message: 'Please verify your account. private diagnostic' }],
+        },
+        { status: 403 },
+      ),
+    );
+    const client = new TwitterClient({ cookies: validCookies });
+    expect(await client.getTweet('123', { captureRead: true })).toMatchObject({
+      success: false,
+      errorCode: 'verification_required',
+      error: 'HTTP 403',
+    });
+    expect(client.upstreamRequests).toBe(2);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a different direct result and finds the exact ID in a wrapped conversation module', async () => {
+    const target = wrappedTweet('123');
+    const itemContent = { tweet_results: { result: target } };
+    const data = {
+      tweetResult: { result: wrappedTweet('789').tweet },
+      threaded_conversation_with_injections_v2: {
+        instructions: [{ entries: [{ content: { items: [{ item: { itemContent } }] } }] }],
+      },
+    };
+    mockFetch.mockResolvedValueOnce(Response.json({ data })).mockResolvedValueOnce(Response.json({ data }));
+    const client = new TwitterClient({ cookies: validCookies });
+    expect(await client.getTweet('123')).toMatchObject({ success: true, tweet: { id: '123' } });
+    expect(await client.getTweet('456')).toMatchObject({ success: false, error: 'Tweet not found in response' });
+  });
+
   it('should return tweet data from root tweetResult', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,

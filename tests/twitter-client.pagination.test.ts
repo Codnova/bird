@@ -68,6 +68,15 @@ describe('TwitterClient pagination for thread and replies', () => {
   });
 
   describe('getRepliesPaged', () => {
+    it('reports a stalled first page when a resume cursor repeats, preserving its replies', async () => {
+      mockFetch.mockResolvedValueOnce(Response.json(makeConversationPayload(['2'], 'A', '1')));
+      const client = new TwitterClient({ cookies: validCookies });
+      const result = await client.getRepliesPaged('1', { cursor: 'A', maxPages: 1 });
+      expect(result).toMatchObject({ success: false, pageOutcome: 'stalled', tweets: [{ id: '2' }] });
+      expect(result.nextCursor).toBeUndefined();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it('returns replies from single page when no cursor in response', async () => {
       mockFetch.mockResolvedValue({
         ok: true,
@@ -220,6 +229,56 @@ describe('TwitterClient pagination for thread and replies', () => {
   });
 
   describe('getThreadPaged', () => {
+    it('ends a cursor cycle before another request and preserves each unique post', async () => {
+      mockFetch
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['1', '2'], 'A')))
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['2', '3'], 'B')))
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['3', '4'], 'A')));
+      const client = new TwitterClient({ cookies: validCookies });
+      const result = await client.getThreadPaged('1', { pageDelayMs: 0 });
+      expect(result).toMatchObject({ success: false, pageOutcome: 'stalled' });
+      expect(result.tweets?.map((tweet) => tweet.id).sort()).toEqual(['1', '2', '3', '4']);
+      expect(result.nextCursor).toBeUndefined();
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('resolves the conversation once when a resumed page omits the focal reply', async () => {
+      mockFetch
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['3'], 'next', '1')))
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['1', '2'], 'ignored', '1')))
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['4'], 'last', '1')));
+      const client = new TwitterClient({ cookies: validCookies });
+      const result = await client.getThreadPaged('2', { cursor: 'resume', maxPages: 2, pageDelayMs: 0 });
+      expect(result).toMatchObject({ success: true, nextCursor: 'last', tweets: [{ id: '3' }, { id: '4' }] });
+      const calls = mockFetch.mock.calls.map(([url]) => JSON.parse(new URL(url).searchParams.get('variables') ?? '{}'));
+      expect(calls.map((variables) => variables.cursor)).toEqual(['resume', undefined, 'next']);
+      expect(calls.every((variables) => variables.focalTweetId === '2')).toBe(true);
+    });
+
+    it('keeps the original cursor when a resumed conversation cannot be verified', async () => {
+      mockFetch
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['3'], 'next', '1')))
+        .mockResolvedValueOnce(Response.json(makeConversationPayload(['1'], undefined, undefined)));
+      const client = new TwitterClient({ cookies: validCookies });
+      const result = await client.getThreadPaged('2', { cursor: 'resume', maxPages: 1 });
+      expect(result).toMatchObject({ success: false, nextCursor: 'resume' });
+      expect(result.error).toContain('conversation ID');
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('uses a wrapped focal reply on the continuation itself without another request', async () => {
+      const response = makeConversationPayload(['3'], undefined, '1');
+      const data = {
+        ...response.data,
+        tweetResult: { result: { tweet: { rest_id: '2', legacy: { conversation_id_str: '1' } } } },
+      };
+      mockFetch.mockResolvedValueOnce(Response.json({ data }));
+      const client = new TwitterClient({ cookies: validCookies });
+      const result = await client.getThreadPaged('2', { cursor: 'resume', maxPages: 1 });
+      expect(result).toMatchObject({ success: true, tweets: [{ id: '3' }] });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it('returns thread tweets from single page', async () => {
       mockFetch.mockResolvedValue({
         ok: true,

@@ -1,13 +1,32 @@
+import {
+  type CaptureOptions,
+  captureReadFailure,
+  captureTimelinePage,
+  classifyReadError,
+  readHttpFailure,
+  requiredReadFailure,
+} from './capture-page.js';
+import { readProfileTimeline } from './profile-timeline.js';
 import type { AbstractConstructor, Mixin, TwitterClientBase } from './twitter-client-base.js';
 import { TWITTER_API_BASE } from './twitter-client-constants.js';
-import { buildUserTweetsFeatures } from './twitter-client-features.js';
-import type { GraphqlTweetResult, SearchResult, TweetData } from './twitter-client-types.js';
-import { extractCursorFromInstructions, parseTweetsFromInstructions } from './twitter-client-utils.js';
+import { buildUserRepliesFeatures, buildUserTweetsFeatures } from './twitter-client-features.js';
+import type { SearchResult, TweetData } from './twitter-client-types.js';
+import {
+  extractCursorFromInstructions,
+  parseTweetsFromInstructions,
+  type TweetInstructions,
+} from './twitter-client-utils.js';
+
+const USER_ID = /^[1-9][0-9]{0,29}$/;
 
 /** Options for user tweets fetch methods */
-export interface UserTweetsFetchOptions {
+export interface UserTweetsFetchOptions extends CaptureOptions {
   /** Include raw GraphQL response in `_raw` field */
   includeRaw?: boolean;
+  /** Probe a single replies-inclusive page with a capture-mode client. */
+  includeReplies?: boolean;
+  /** Read the dedicated Replies tab, preserving conversation context separately. */
+  repliesOnly?: boolean;
 }
 
 /** Options for paginated user tweets fetch */
@@ -34,12 +53,6 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
       super(...args);
     }
 
-    private async getUserTweetsQueryIds(): Promise<string[]> {
-      const primary = await this.getQueryId('UserTweets');
-      // Fallback query ID observed from web client
-      return Array.from(new Set([primary, 'Wms1GvIiHXAPBaCr9KblaA']));
-    }
-
     /**
      * Get tweets from a user's profile timeline (single page).
      */
@@ -59,8 +72,16 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         return { success: false, error: `Invalid limit: ${limit}` };
       }
 
-      const { includeRaw = false, maxPages, pageDelayMs = 1000 } = options;
-      const features = buildUserTweetsFeatures();
+      const { includeRaw = false, maxPages, pageDelayMs = 1000, includeReplies = false, repliesOnly = false } = options;
+      if (includeReplies && repliesOnly) {
+        return { success: false, error: 'Choose one account timeline variant' };
+      }
+      const comparison = repliesOnly || includeReplies;
+      if (comparison && (!options.capturePage || !this.captureTransport || !USER_ID.test(userId))) {
+        return { success: false, error: 'Replies comparison requires capture mode and a numeric user ID' };
+      }
+      const operation = repliesOnly ? 'UserRepliesTimeline' : includeReplies ? 'UserTweetsAndReplies' : 'UserTweets';
+      const features = repliesOnly ? buildUserRepliesFeatures() : buildUserTweetsFeatures();
       const pageSize = 20;
       const seen = new Set<string>();
       const tweets: TweetData[] = [];
@@ -74,14 +95,18 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
       const fetchPage = async (pageCount: number, pageCursor?: string) => {
         let lastError: string | undefined;
         let had404 = false;
-        const queryIds = await this.getUserTweetsQueryIds();
+        // A comparison consumes exactly one request, even when the cached ID has expired.
+        const queryIds = comparison
+          ? (await this.readQueryIds(operation, [])).slice(0, 1)
+          : await this.readQueryIds(operation, ['Wms1GvIiHXAPBaCr9KblaA']);
 
         const variables = {
           userId,
           count: pageCount,
           includePromotedContent: false, // Filter out ads
-          withQuickPromoteEligibilityTweetFields: true,
+          ...(repliesOnly ? { withCommunity: true } : { withQuickPromoteEligibilityTweetFields: true }),
           withVoice: true,
+          ...(includeReplies ? { withCommunity: true, sortByMostLiked: false } : {}),
           ...(pageCursor ? { cursor: pageCursor } : {}),
         };
 
@@ -96,7 +121,7 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         });
 
         for (const queryId of queryIds) {
-          const url = `${TWITTER_API_BASE}/${queryId}/UserTweets?${params.toString()}`;
+          const url = `${TWITTER_API_BASE}/${queryId}/${operation}?${params.toString()}`;
 
           try {
             const response = await this.fetchWithTimeout(url, {
@@ -104,72 +129,97 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
               headers: this.getHeaders(),
             });
 
+            if (options.capturePage && !response.ok) {
+              const failure = await readHttpFailure(response);
+              if (comparison && failure.had404) {
+                const profileFailure: SearchResult['profileFailure'] = failure.compatibilityFailure
+                  ? 'query_rejected'
+                  : failure.emptyBody
+                    ? 'empty_404'
+                    : 'http_404';
+                return { ...failure, profileFailure };
+              }
+              if (!failure.had404) {
+                return failure;
+              }
+              had404 = true;
+              lastError = failure.error;
+              continue;
+            }
+
             if (response.status === 404) {
               had404 = true;
               lastError = `HTTP ${response.status}`;
               continue;
             }
 
+            if ([401, 403, 429].includes(response.status)) {
+              const error = `HTTP ${response.status}`;
+              return {
+                success: false as const,
+                error,
+                errorCode: classifyReadError(error, response.status),
+                had404: false,
+              };
+            }
+
             if (!response.ok) {
               const text = await response.text();
-              return { success: false as const, error: `HTTP ${response.status}: ${text.slice(0, 200)}`, had404 };
+              return {
+                success: false as const,
+                error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
+                had404: false,
+              };
             }
 
             const data = (await response.json()) as {
-              data?: {
-                user?: {
-                  result?: {
-                    timeline?: {
-                      timeline?: {
-                        instructions?: Array<{
-                          type?: string;
-                          entries?: Array<{
-                            content?: {
-                              itemContent?: {
-                                tweet_results?: {
-                                  result?: GraphqlTweetResult;
-                                };
-                              };
-                              item?: {
-                                itemContent?: {
-                                  tweet_results?: {
-                                    result?: GraphqlTweetResult;
-                                  };
-                                };
-                              };
-                              items?: Array<{
-                                item?: {
-                                  itemContent?: {
-                                    tweet_results?: {
-                                      result?: GraphqlTweetResult;
-                                    };
-                                  };
-                                };
-                                itemContent?: {
-                                  tweet_results?: {
-                                    result?: GraphqlTweetResult;
-                                  };
-                                };
-                                content?: {
-                                  itemContent?: {
-                                    tweet_results?: {
-                                      result?: GraphqlTweetResult;
-                                    };
-                                  };
-                                };
-                              }>;
-                              cursorType?: string;
-                              value?: string;
-                            };
-                          }>;
-                        }>;
-                      };
-                    };
-                  };
-                };
-              };
+              data?: { user?: { result?: { timeline?: { timeline?: { instructions?: TweetInstructions } } } } };
               errors?: Array<{ message: string }>;
             };
+
+            if (options.capturePage) {
+              const failure = requiredReadFailure(data.errors);
+              if (comparison && failure?.had404) {
+                return { ...failure, profileFailure: 'query_rejected' as const };
+              }
+              if (failure?.had404 && this.captureTransport) {
+                had404 = true;
+                lastError = failure.error;
+                continue;
+              }
+              if (failure) {
+                return failure;
+              } else {
+                const profile = readProfileTimeline(data, operation, userId);
+                if (!profile.ok && profile.reason !== 'missing_instructions') {
+                  const unavailable = profile.reason === 'unavailable';
+                  return {
+                    success: false as const,
+                    error: unavailable ? 'User unavailable' : 'Timeline account mismatch',
+                    errorCode: unavailable ? ('unavailable' as const) : ('upstream' as const),
+                    had404: false,
+                  };
+                }
+                const captureResult = captureTimelinePage(
+                  profile.ok ? profile.instructions : undefined,
+                  pageCursor,
+                  { quoteDepth: this.quoteDepth, includeRaw, ...(repliesOnly ? { replyAuthorId: userId } : {}) },
+                  'account',
+                  data.errors,
+                  data,
+                );
+                if (captureResult.success) {
+                  await this.captureTransport?.remember(operation, queryId);
+                }
+                return {
+                  success: true as const,
+                  tweets: captureResult.tweets ?? [],
+                  cursor: captureResult.nextCursor,
+                  had404,
+                  captureResult,
+                };
+              }
+            }
 
             if (data.errors && data.errors.length > 0) {
               // Check for common errors
@@ -190,6 +240,9 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
             return { success: true as const, tweets: pageTweets, cursor: pageCursorValue, had404 };
           } catch (error) {
             lastError = error instanceof Error ? error.message : String(error);
+            if (options.capturePage) {
+              return { success: false as const, error: lastError, had404: false };
+            }
           }
         }
 
@@ -201,16 +254,38 @@ export function withUserTweets<TBase extends AbstractConstructor<TwitterClientBa
         if (firstAttempt.success) {
           return firstAttempt;
         }
-        if (firstAttempt.had404) {
-          await this.refreshQueryIds();
+        if (firstAttempt.had404 && !comparison) {
+          const failure = await this.refreshReadQueryIds(operation);
+          if (failure) {
+            return failure;
+          }
           const secondAttempt = await fetchPage(pageCount, pageCursor);
           if (secondAttempt.success) {
             return secondAttempt;
           }
-          return { success: false as const, error: secondAttempt.error };
+          return secondAttempt;
         }
-        return { success: false as const, error: firstAttempt.error };
+        return firstAttempt;
       };
+
+      if (options.capturePage) {
+        const page = await fetchWithRefresh(Math.min(pageSize, limit), cursor);
+        let result: SearchResult;
+        if (!page.success) {
+          result = captureReadFailure(page);
+        } else if ('captureResult' in page && page.captureResult) {
+          result = page.captureResult;
+        } else {
+          result = { success: false, pageOutcome: 'invalid', error: 'Missing capture result', errorCode: 'upstream' };
+        }
+        return operation === 'UserTweets'
+          ? result
+          : {
+              ...result,
+              timelineVariant: operation,
+              ...(repliesOnly ? { firstPage: !cursor } : {}),
+            };
+      }
 
       while (tweets.length < limit) {
         // Add delay between pages (but not before the first page)

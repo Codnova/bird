@@ -1,0 +1,14 @@
+{
+  "tweets": [],
+  "nextCursor": null,
+  "pageOutcome": "invalid",
+  "pageDiagnostic": {
+    "reason": "no_terminal_evidence",
+    "instructionCount": 1,
+    "entryCount": 1,
+    "unknownEntryCount": 0,
+    "bottomCursorCount": 0
+  },
+  "error": "Unrecognized, incomplete or conflicting timeline instructions",
+  "errorCode": "upstream"
+}

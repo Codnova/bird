@@ -1,8 +1,26 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { CaptureTransport } from './capture-transport.js';
 import { runtimeQueryIds } from './runtime-query-ids.js';
 import { type OperationName, QUERY_IDS, TARGET_QUERY_ID_OPERATIONS } from './twitter-client-constants.js';
 import type { CurrentUserResult, TwitterClientOptions } from './twitter-client-types.js';
 import { normalizeQuoteDepth } from './twitter-client-utils.js';
+
+const DECIMAL_SECONDS = /^\d+$/;
+// Date.parse also accepts values such as "-3600" as a calendar year.
+// All three HTTP date forms include a day name and time.
+const HTTP_DATE = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[ ,].*\b\d\d:\d\d:\d\d\b/i;
+
+function responseRetryAt(headers: Headers, status: number): string | undefined {
+  const now = Date.now();
+  const retry = headers.get('retry-after');
+  const reset = status === 429 ? headers.get('x-rate-limit-reset') : null;
+  const times = [
+    retry !== null && DECIMAL_SECONDS.test(retry) ? now + Number(retry) * 1000 : NaN,
+    retry !== null && HTTP_DATE.test(retry) ? Date.parse(retry) : NaN,
+    reset !== null && DECIMAL_SECONDS.test(reset) ? Number(reset) * 1000 : NaN,
+  ].filter((value) => Number.isFinite(value) && value >= now && value <= 8.64e15);
+  return times.length ? new Date(Math.max(...times)).toISOString() : undefined;
+}
 
 // biome-ignore lint/suspicious/noExplicitAny: TS mixin base constructor requirement.
 export type Constructor<T = object> = new (...args: any[]) => T;
@@ -13,6 +31,11 @@ export type Mixin<TBase extends AbstractConstructor<TwitterClientBase>, TAdded> 
 ) => TwitterClientBase & TAdded;
 
 export abstract class TwitterClientBase {
+  /** Transport attempts on this client, including lookups and retries. */
+  upstreamRequests = 0;
+  upstreamStatus?: number;
+  upstreamRetryAt?: string;
+  protected readonly captureTransport?: CaptureTransport;
   protected authToken: string;
   protected ct0: string;
   protected cookieHeader: string;
@@ -34,6 +57,9 @@ export abstract class TwitterClientBase {
       options.userAgent ||
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
     this.timeoutMs = options.timeoutMs;
+    if (options.captureMode) {
+      this.captureTransport = new CaptureTransport(options.timeoutMs);
+    }
     this.quoteDepth = normalizeQuoteDepth(options.quoteDepth);
     this.clientUuid = randomUUID();
     this.clientDeviceId = randomUUID();
@@ -55,7 +81,10 @@ export abstract class TwitterClientBase {
       return;
     }
     try {
-      await runtimeQueryIds.refresh(TARGET_QUERY_ID_OPERATIONS, { force: true });
+      await runtimeQueryIds.refresh(TARGET_QUERY_ID_OPERATIONS, {
+        force: true,
+        onRequest: () => this.upstreamRequests++,
+      });
     } catch {
       // ignore refresh failures; callers will fall back to baked-in IDs
     }
@@ -73,28 +102,80 @@ export abstract class TwitterClientBase {
     return { result: secondAttempt, refreshed: true };
   }
 
+  protected async readQueryIds(operation: OperationName, alternatives: string[]) {
+    if (this.captureTransport) {
+      return this.captureTransport.candidates(operation, alternatives);
+    }
+    const primary = await this.getQueryId(operation);
+    return [...new Set([primary, ...alternatives])];
+  }
+
+  protected async refreshReadQueryIds(operation: OperationName) {
+    if (this.captureTransport) {
+      const status = this.upstreamStatus;
+      const retryAt = this.upstreamRetryAt;
+      const failure = await this.captureTransport.repair(operation, (url, init) => this.fetchWithTimeout(url, init));
+      // A successful asset download cannot turn a failed API read into HTTP 200.
+      if (failure?.errorCode === 'upstream' && this.upstreamStatus === 200 && !this.upstreamRetryAt) {
+        this.upstreamStatus = status;
+        this.upstreamRetryAt = retryAt;
+      }
+      return failure;
+    }
+    await this.refreshQueryIds();
+    return undefined;
+  }
+
   protected async getTweetDetailQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId('TweetDetail');
-    return Array.from(new Set([primary, '97JF30KziU00483E_8elBA', 'aFvUsJm2c-oDkJV75blV6g']));
+    return this.readQueryIds('TweetDetail', ['97JF30KziU00483E_8elBA', 'aFvUsJm2c-oDkJV75blV6g']);
   }
 
   protected async getSearchTimelineQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId('SearchTimeline');
-    return Array.from(new Set([primary, 'M1jEez78PEfVfbQLvlWMvQ', '5h0kNbk3ii97rmfY6CdgAA', 'Tp1sewRU1AsZpBWhqCZicQ']));
+    return this.readQueryIds('SearchTimeline', [
+      'M1jEez78PEfVfbQLvlWMvQ',
+      '5h0kNbk3ii97rmfY6CdgAA',
+      'Tp1sewRU1AsZpBWhqCZicQ',
+    ]);
   }
 
   protected async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    if (this.captureTransport) {
+      return this.captureTransport.fetch(
+        url,
+        init,
+        () => {
+          this.upstreamRequests++;
+          this.upstreamStatus = undefined;
+          this.upstreamRetryAt = undefined;
+        },
+        (response) => this.observeResponse(response),
+      );
+    }
+    this.upstreamRequests++;
+    this.upstreamStatus = undefined;
+    this.upstreamRetryAt = undefined;
     if (!this.timeoutMs || this.timeoutMs <= 0) {
-      return fetch(url, init);
+      return this.observeResponse(await fetch(url, init));
     }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: controller.signal });
+      return this.observeResponse(await fetch(url, { ...init, signal: controller.signal }));
     } finally {
       clearTimeout(timeoutId);
     }
+  }
+
+  private observeResponse(response: Response): Response {
+    this.upstreamStatus = response.status;
+    if (response.headers) {
+      this.upstreamRetryAt = responseRetryAt(response.headers, response.status);
+      if (this.upstreamRetryAt && Date.parse(this.upstreamRetryAt) > Date.now()) {
+        this.captureTransport?.stop();
+      }
+    }
+    return response;
   }
 
   protected getHeaders(): Record<string, string> {

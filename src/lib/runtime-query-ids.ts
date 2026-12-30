@@ -1,54 +1,24 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { discoverClassicQueryIds } from './classic-query-ids.js';
+
+export { DiscoveryStop } from './classic-query-ids.js';
 
 const DEFAULT_CACHE_FILENAME = 'query-ids-cache.json';
 const DEFAULT_TTL_MS: number = 24 * 60 * 60 * 1000;
 
-const DISCOVERY_PAGES: string[] = [
-  'https://x.com/?lang=en',
-  'https://x.com/explore',
-  'https://x.com/notifications',
-  'https://x.com/settings/profile',
-];
-
-const BUNDLE_URL_REGEX = /https:\/\/abs\.twimg\.com\/responsive-web\/client-web(?:-legacy)?\/[A-Za-z0-9.-]+\.js/g;
 const QUERY_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
-
-const OPERATION_PATTERNS = [
-  {
-    regex: /e\.exports=\{queryId\s*:\s*["']([^"']+)["']\s*,\s*operationName\s*:\s*["']([^"']+)["']/gs,
-    operationGroup: 2,
-    queryIdGroup: 1,
-  },
-  {
-    regex: /e\.exports=\{operationName\s*:\s*["']([^"']+)["']\s*,\s*queryId\s*:\s*["']([^"']+)["']/gs,
-    operationGroup: 1,
-    queryIdGroup: 2,
-  },
-  {
-    regex: /operationName\s*[:=]\s*["']([^"']+)["'](.{0,4000}?)queryId\s*[:=]\s*["']([^"']+)["']/gs,
-    operationGroup: 1,
-    queryIdGroup: 3,
-  },
-  {
-    regex: /queryId\s*[:=]\s*["']([^"']+)["'](.{0,4000}?)operationName\s*[:=]\s*["']([^"']+)["']/gs,
-    operationGroup: 3,
-    queryIdGroup: 1,
-  },
-] as const;
-
-const HEADERS = {
-  'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
-  Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.9',
-};
 
 export type RuntimeQueryIdSnapshot = {
   fetchedAt: string;
   ttlMs: number;
   ids: Record<string, string>;
+  /** Only successful, validated reads establish these IDs. A public catalog refresh cannot replace them. */
+  verified?: Record<string, string>;
+  /** Operation timestamps prevent unrelated discoveries from renewing stale IDs. */
+  updated?: Record<string, string>;
   discovery: {
     pages: string[];
     bundles: string[];
@@ -60,6 +30,8 @@ export type RuntimeQueryIdSnapshotInfo = {
   cachePath: string;
   ageMs: number;
   isFresh: boolean;
+  /** Operations observed in this explicit refresh. Never inferred from the saved cache. */
+  refreshedOperations?: string[];
 };
 
 export type RuntimeQueryIdsOptions = {
@@ -73,17 +45,16 @@ export type RuntimeQueryIdStore = {
   ttlMs: number;
   getSnapshotInfo: () => Promise<RuntimeQueryIdSnapshotInfo | null>;
   getQueryId: (operationName: string) => Promise<string | null>;
-  refresh: (operationNames: string[], opts?: { force?: boolean }) => Promise<RuntimeQueryIdSnapshotInfo | null>;
+  refresh: (operationNames: string[], opts?: RefreshOptions) => Promise<RuntimeQueryIdSnapshotInfo | null>;
+  remember: (operation: string, queryId: string) => Promise<void>;
   clearMemory: () => void;
 };
 
-async function fetchText(fetchImpl: typeof fetch, url: string): Promise<string> {
-  const response = await fetchImpl(url, { headers: HEADERS });
-  if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(`HTTP ${response.status} for ${url}: ${body.slice(0, 120)}`);
-  }
-  return response.text();
+interface RefreshOptions {
+  force?: boolean;
+  onRequest?: () => void;
+  /** Metered capture returns a candidate only. The caller records it after a validated read. */
+  captureFetch?: typeof fetch;
 }
 
 function resolveDefaultCachePath(): string {
@@ -115,9 +86,19 @@ function parseSnapshot(raw: unknown): RuntimeQueryIdSnapshot | null {
   }
 
   const normalizedIds: Record<string, string> = {};
+  const verified: Record<string, string> = {};
+  const updated: Record<string, string> = {};
+  const timestamps = record.updated as Record<string, unknown> | undefined;
+  const winners = record.verified as Record<string, unknown> | undefined;
   for (const [key, value] of Object.entries(ids)) {
-    if (typeof value === 'string' && value.trim().length > 0) {
-      normalizedIds[key] = value.trim();
+    if (typeof value === 'string' && QUERY_ID_REGEX.test(value)) {
+      normalizedIds[key] = value;
+      const winner = winners?.[key];
+      if (typeof winner === 'string' && QUERY_ID_REGEX.test(winner)) {
+        verified[key] = winner;
+      }
+      const stamp = timestamps?.[key];
+      updated[key] = typeof stamp === 'string' ? stamp : fetchedAt;
     }
   }
 
@@ -125,6 +106,8 @@ function parseSnapshot(raw: unknown): RuntimeQueryIdSnapshot | null {
     fetchedAt,
     ttlMs,
     ids: normalizedIds,
+    verified,
+    updated,
     discovery: {
       pages: pages.filter((p) => typeof p === 'string') as string[],
       bundles: bundles.filter((b) => typeof b === 'string') as string[],
@@ -143,93 +126,36 @@ async function readSnapshotFromDisk(cachePath: string): Promise<RuntimeQueryIdSn
 
 async function writeSnapshotToDisk(cachePath: string, snapshot: RuntimeQueryIdSnapshot): Promise<void> {
   await mkdir(path.dirname(cachePath), { recursive: true });
-  await writeFile(cachePath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
-}
-
-async function discoverBundles(fetchImpl: typeof fetch): Promise<string[]> {
-  const bundles = new Set<string>();
-  for (const page of DISCOVERY_PAGES) {
-    try {
-      const html = await fetchText(fetchImpl, page);
-      for (const match of html.matchAll(BUNDLE_URL_REGEX)) {
-        bundles.add(match[0]);
-      }
-    } catch {
-      // ignore discovery page failures; other pages often work
-    }
-  }
-  const discovered = [...bundles];
-  if (discovered.length === 0) {
-    throw new Error('No client bundles discovered; x.com layout may have changed.');
-  }
-  return discovered;
-}
-
-function extractOperations(
-  bundleContents: string,
-  bundleLabel: string,
-  targets: Set<string>,
-  discovered: Map<string, { queryId: string; bundle: string }>,
-): void {
-  for (const pattern of OPERATION_PATTERNS) {
-    pattern.regex.lastIndex = 0;
-    while (true) {
-      const match = pattern.regex.exec(bundleContents);
-      if (match === null) {
-        break;
-      }
-      const operationName = match[pattern.operationGroup];
-      const queryId = match[pattern.queryIdGroup];
-      if (!operationName || !queryId) {
-        continue;
-      }
-      if (!targets.has(operationName)) {
-        continue;
-      }
-      if (!QUERY_ID_REGEX.test(queryId)) {
-        continue;
-      }
-      if (discovered.has(operationName)) {
-        continue;
-      }
-      discovered.set(operationName, { queryId, bundle: bundleLabel });
-      if (discovered.size === targets.size) {
-        return;
-      }
-    }
+  const temp = `${cachePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
+    await rename(temp, cachePath);
+  } finally {
+    await unlink(temp).catch(() => {});
   }
 }
 
-async function fetchAndExtract(
-  fetchImpl: typeof fetch,
-  bundleUrls: string[],
-  targets: Set<string>,
-): Promise<Map<string, { queryId: string; bundle: string }>> {
-  const discovered = new Map<string, { queryId: string; bundle: string }>();
-  const CONCURRENCY = 6;
-
-  for (let i = 0; i < bundleUrls.length; i += CONCURRENCY) {
-    const chunk = bundleUrls.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      chunk.map(async (url) => {
-        if (discovered.size === targets.size) {
-          return;
-        }
-        const label = url.split('/').at(-1) ?? url;
-        try {
-          const js = await fetchText(fetchImpl, url);
-          extractOperations(js, label, targets, discovered);
-        } catch {
-          // ignore failed bundles
-        }
-      }),
-    );
-    if (discovered.size === targets.size) {
-      break;
-    }
+// Exclusive creation bounds refresh across independent CLI processes. Leave the
+// marker after failures too, so a broken endpoint cannot trigger a scan per poll.
+async function claimDiscovery(cachePath: string, operation: string): Promise<boolean> {
+  if (!QUERY_ID_REGEX.test(operation)) {
+    return false;
   }
-
-  return discovered;
+  const marker = `${cachePath}.${operation}.refresh`;
+  try {
+    await mkdir(path.dirname(cachePath), { recursive: true });
+    const previous = await stat(marker).catch(() => null);
+    if (previous) {
+      if (Date.now() - previous.mtimeMs < 15 * 60_000) {
+        return false;
+      }
+      await unlink(marker);
+    }
+    await writeFile(marker, '', { flag: 'wx', mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function createRuntimeQueryIdStore(options: RuntimeQueryIdsOptions = {}): RuntimeQueryIdStore {
@@ -275,50 +201,97 @@ export function createRuntimeQueryIdStore(options: RuntimeQueryIdsOptions = {}):
     return info.snapshot.ids[operationName] ?? null;
   };
 
-  const refresh = async (
+  // A catalog timestamp is not proof of a working ID. Learn on first success
+  // and avoid writing again until renewal or a different winner is necessary.
+  const remember = async (operation: string, queryId: string) => {
+    if (!QUERY_ID_REGEX.test(queryId)) {
+      return;
+    }
+    const old = await loadSnapshot();
+    const last = old?.updated?.[operation] ?? old?.fetchedAt ?? '';
+    if (old?.verified?.[operation] === queryId && Date.now() - Date.parse(last) < old.ttlMs) {
+      return;
+    }
+    const stamp = new Date().toISOString();
+    const current = (await readSnapshotFromDisk(cachePath)) ?? old;
+    const snapshot: RuntimeQueryIdSnapshot = {
+      fetchedAt: current?.fetchedAt ?? stamp,
+      ttlMs,
+      ids: { ...current?.ids, [operation]: queryId },
+      verified: { ...current?.verified, [operation]: queryId },
+      updated: { ...current?.updated, [operation]: stamp },
+      discovery: current?.discovery ?? { pages: [], bundles: [] },
+    };
+    await writeSnapshotToDisk(cachePath, snapshot);
+    memorySnapshot = snapshot;
+  };
+
+  const discover = async (
     operationNames: string[],
-    opts: { force?: boolean } = {},
+    opts: RefreshOptions,
   ): Promise<RuntimeQueryIdSnapshotInfo | null> => {
-    if (refreshInFlight) {
-      return refreshInFlight;
+    const current = await getSnapshotInfo();
+    if (
+      !opts.force &&
+      current?.isFresh &&
+      operationNames.every(
+        (name) => Date.now() - Date.parse(current.snapshot.updated?.[name] ?? '') <= current.snapshot.ttlMs,
+      )
+    ) {
+      return current;
     }
 
-    refreshInFlight = (async () => {
-      const current = await getSnapshotInfo();
-      if (!opts.force && current?.isFresh) {
-        return current;
+    const bounded = !!opts.captureFetch;
+    if (bounded && !(await claimDiscovery(cachePath, operationNames[0]))) {
+      return current;
+    }
+    const measuredFetch: typeof fetch = (url, init) => {
+      opts.onRequest?.();
+      return (opts.captureFetch ?? fetchImpl)(url, init);
+    };
+    const { discovered, pages, bundles } = await discoverClassicQueryIds(operationNames, measuredFetch, bounded);
+    if (discovered.size === 0) {
+      return current ?? null;
+    }
+
+    const stamp = new Date().toISOString();
+    const prior = (await readSnapshotFromDisk(cachePath)) ?? current?.snapshot;
+    const ids: Record<string, string> = { ...prior?.ids };
+    const updated: Record<string, string> = { ...prior?.updated };
+    for (const name of operationNames) {
+      const entry = discovered.get(name);
+      if (entry?.queryId) {
+        ids[name] = entry.queryId;
+        updated[name] = stamp;
       }
+    }
 
-      const targets = new Set(operationNames);
-      const bundleUrls = await discoverBundles(fetchImpl);
-      const discovered = await fetchAndExtract(fetchImpl, bundleUrls, targets);
-      if (discovered.size === 0) {
-        return current ?? null;
-      }
+    const snapshot: RuntimeQueryIdSnapshot = {
+      fetchedAt: stamp,
+      updated,
+      ttlMs,
+      ids,
+      verified: prior?.verified,
+      discovery: { pages, bundles },
+    };
 
-      const ids: Record<string, string> = {};
-      for (const name of operationNames) {
-        const entry = discovered.get(name);
-        if (entry?.queryId) {
-          ids[name] = entry.queryId;
-        }
-      }
+    if (bounded) {
+      // A public script alone cannot prove this operation accepts our request.
+      // Do not publish the candidate to other calls, even in this process.
+      return { snapshot, cachePath, ageMs: 0, isFresh: true };
+    }
+    await writeSnapshotToDisk(cachePath, snapshot);
+    memorySnapshot = snapshot;
+    const info = await getSnapshotInfo();
+    return info && { ...info, refreshedOperations: [...discovered.keys()] };
+  };
 
-      const snapshot: RuntimeQueryIdSnapshot = {
-        fetchedAt: new Date().toISOString(),
-        ttlMs,
-        ids,
-        discovery: {
-          pages: [...DISCOVERY_PAGES],
-          bundles: bundleUrls.map((url) => url.split('/').at(-1) ?? url),
-        },
-      };
-
-      await writeSnapshotToDisk(cachePath, snapshot);
-      memorySnapshot = snapshot;
-
-      return getSnapshotInfo();
-    })().finally(() => {
+  const refresh = async (operationNames: string[], opts: RefreshOptions = {}) => {
+    // Never share an automatic repair with a concurrent manual catalog refresh.
+    if (opts.captureFetch) {
+      return discover(operationNames, opts);
+    }
+    refreshInFlight ??= discover(operationNames, opts).finally(() => {
       refreshInFlight = null;
     });
 
@@ -330,6 +303,7 @@ export function createRuntimeQueryIdStore(options: RuntimeQueryIdsOptions = {}):
     ttlMs,
     getSnapshotInfo,
     getQueryId,
+    remember,
     refresh,
     clearMemory() {
       memorySnapshot = null;

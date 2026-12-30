@@ -297,9 +297,49 @@ export interface GetTweetResult {
   success: boolean;
   tweet?: TweetData;
   error?: string;
+  errorCode?: ErrorCode;
 }
 
-export type SearchResult =
+export type ErrorCode =
+  | 'rate_limit'
+  | 'verification_required'
+  | 'auth'
+  | 'access_denied'
+  | 'unavailable'
+  | 'identity_conflict'
+  | 'upstream';
+export type PageOutcome = 'terminal' | 'continuation' | 'stalled' | 'invalid';
+export type PageDiagnostic = {
+  reason:
+    | 'missing_instructions'
+    | 'empty_instructions'
+    | 'malformed_instructions'
+    | 'no_terminal_evidence'
+    | 'no_direct_membership_evidence'
+    | 'conflicting_cursors'
+    | 'conflicting_identity'
+    | 'optional_field_error'
+    | 'repeated_cursor';
+  instructionCount: number;
+  entryCount: number;
+  unknownEntryCount: number;
+  bottomCursorCount: number;
+  /** Empty search with an explicit stop and a cursor. Requires independent verification. */
+  emptySearchBoundary?: true;
+  /** Strict structural clue only. Never a verified end or a continuation. */
+  searchBoundary?: 'replace_stop_v1';
+  rejectedRecordCount?: number;
+  /** Optional numeric structural witness for offline capture parser replay. */
+  structure?: number[];
+};
+
+export interface MembershipEntry {
+  entryId: string;
+  postId: string;
+  role: 'direct' | 'unavailable';
+}
+
+export type SearchResult = (
   | {
       success: true;
       tweets: TweetData[];
@@ -312,10 +352,43 @@ export type SearchResult =
       tweets?: TweetData[];
       /** Cursor for fetching the next page of results */
       nextCursor?: string;
-    };
+    }
+) & {
+  pageOutcome?: PageOutcome;
+  /** Distinguishes an experimental account page from the normal checkpoint stream. */
+  timelineVariant?: 'UserTweetsAndReplies' | 'UserRepliesTimeline';
+  /** Author-matched replies, excluding pins, reposts and supplemental context. */
+  replyPostIds?: string[];
+  /** Unambiguous direct and focal replies in page order, excluding parent appearances. */
+  replyEntryIds?: string[];
+  /** Distinguish an initial Replies tab request from a continuation without exposing the cursor. */
+  firstPage?: boolean;
+  /** Fixed diagnostics for a failed optional profile request. Never contains a URL or body. */
+  profileFailure?: 'empty_404' | 'http_404' | 'query_rejected';
+  /** Only an explicit bottom attests that the provider ended the timeline. */
+  terminalEvidence?: 'bottom' | 'inferred';
+  errorCode?: ErrorCode;
+  pageDiagnostic?: PageDiagnostic;
+  /** Set for upstream GraphQL error envelopes. The CLI reports only a fixed category. */
+  graphqlFailure?: true;
+  owner?: { id: string; handle: string };
+  /** Direct chronological entries on an authenticated membership timeline. */
+  membershipEntries?: MembershipEntry[];
+  /** Related posts carried in module, pin or wrapped entries on a membership page. */
+  contextTweets?: TweetData[];
+  /** IDs of explicit owner Likes entries whose post content is unavailable. */
+  unavailablePostIds?: string[];
+  /** Posts encountered only as pins, never in chronological entries on this page. */
+  pinnedPostIds?: string[];
+  /** Supplemental non-member rows, never evidence of chronological progress. */
+  contextPostIds?: string[];
+  /** Recognized conversation rows shown in a feed, excluded from chronological progress. */
+  threadPostIds?: string[];
+};
 
 export interface CurrentUserResult {
   success: boolean;
+  errorCode?: ErrorCode;
   user?: {
     id: string;
     username: string;
@@ -359,6 +432,8 @@ export interface AboutAccountResult {
 }
 
 export interface TwitterClientOptions {
+  /** A single, metered archive command. Leave disabled on multi-page clients. */
+  captureMode?: boolean;
   cookies: TwitterCookies;
   userAgent?: string;
   timeoutMs?: number;
